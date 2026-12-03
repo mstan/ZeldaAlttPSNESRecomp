@@ -19,6 +19,17 @@ description = "Use MSU-1 PCM music while leaving the game ROM stock."
 group = "Audio"
 default_enabled = false
 
+[[resource]]
+feature = "msu1"
+id = "music_pack"
+label = "MSU-1 music pack"
+description = "Select an ALttP .msu file with its matching PCM tracks, or select the folder containing a PCM-only pack."
+format = "file-or-directory"
+file_patterns = "*.msu,*.MSU"
+file_description = "MSU-1 music pack"
+identity = "snes.msu1.pack"
+required = true
+
 [[plugin]]
 feature = "msu1"
 id = "zelda-alttp.msu1"
