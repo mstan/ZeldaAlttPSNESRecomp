@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
       .sram_path = "saves/zelda.srm", .state_menu_hotkeys = 1,
       .rewind_settings = 1, .in_game_launcher = 1, .display_aspect_supported = 1,
       .shader_supported = 1, .widescreen_supported = 1, .native_widescreen = 1,
-      .msu1_supported = 1, .prepare_frame = prepare_frame, .begin_sim_frame = begin_frame,
+      .prepare_frame = prepare_frame, .begin_sim_frame = begin_frame,
       .create_spc_player = SmwSpcPlayer_Create, .on_machine_ready = ZeldaWorldSetup,
       .attach_window = ZeldaWorldAttachWindow, .handle_event = world_event,
       .poll_pause = world_pause, .present_frame = present_world, .compute_viewport = viewport,
