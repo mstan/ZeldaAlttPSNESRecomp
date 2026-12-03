@@ -19,9 +19,53 @@ description = "Widen the view to match your window at a fixed 224-line height. A
 group = "Display"
 default_enabled = true
 
+[[option]]
+feature = "widescreen"
+id = "aspect"
+label = "Aspect ratio"
+description = "Fit to screen follows the window. Room boundaries still limit visible content."
+group = "Display"
+type = "choice"
+default = "fit"
+
+[[option.choice]]
+value = "fit"
+label = "Fit to screen"
+[[option.choice]]
+value = "16:9"
+label = "16:9"
+[[option.choice]]
+value = "21:9"
+label = "21:9"
+[[option.choice]]
+value = "32:9"
+label = "32:9"
+
 [[plugin]]
 feature = "widescreen"
 id = "zelda-alttp.widescreen"
+
+[[option]]
+feature = "widescreen"
+id = "aspect"
+label = "Aspect ratio"
+description = "Fit to screen follows the window. Room boundaries still limit visible content."
+group = "Display"
+type = "choice"
+default = "fit"
+
+[[option.choice]]
+value = "fit"
+label = "Fit to screen"
+[[option.choice]]
+value = "16:9"
+label = "16:9"
+[[option.choice]]
+value = "21:9"
+label = "21:9"
+[[option.choice]]
+value = "32:9"
+label = "32:9"
 
 [[plugin]]
 feature = "widescreen"
