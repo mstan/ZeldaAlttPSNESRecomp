@@ -40,11 +40,7 @@ typedef struct WorldBackground {
 } WorldBackground;
 /* ROM's canonical area-head table, not a rectangular room-ID assumption.
  * Each cell is 512px. Four cells may share one 1024px native area. */
-static const uint8_t heads[64]={
- 0,0,2,3,3,5,5,7,0,0,10,3,3,5,5,15,
- 16,17,18,19,20,21,22,23,24,24,26,27,27,29,30,30,
- 24,24,34,27,27,37,30,30,40,41,42,43,44,45,46,47,
- 48,48,50,51,52,53,53,55,48,48,58,59,60,53,53,63};
+#define heads (RomPtr(0x02a5ec))
 typedef struct WorldArea {
   uint8_t ram[0x20000];
   uint16_t interactive[16];
