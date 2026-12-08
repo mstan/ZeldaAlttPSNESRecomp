@@ -1445,6 +1445,9 @@ bool ZeldaWorldFrameBegin(uint32_t *inputs) {
 }
 static bool adopt_area(unsigned id,bool crossing) {
  WorldArea*r=areas[id];if(!r||!r->valid)return false;
+ /* Weather stays live when the party crosses a cached outdoor area. Carry
+  * the same overlay map and phase that the world compositor is displaying. */
+ const WorldArea*background=background_math_area(r);
  NativeActor travelers[16];uint8_t source[16],destination[16];unsigned count=0;
  bool occupied[16],reserved[16]={false};for(unsigned k=0;k<16;k++)occupied[k]=r->ram[0xdd0+k]!=0;
  unsigned previous=native_area();
@@ -1489,13 +1492,13 @@ static bool adopt_area(unsigned id,bool crossing) {
  wr16(0x618,sy+114);wr16(0x61a,sy+112);wr16(0x61c,sx+130);wr16(0x61e,sx+128);
  memset(g_ram+0x624,0,8);
  memcpy(g_ppu->vram+0x2000,r->vram+0x2000,0x4000);
- memcpy(g_ppu->vram+0x1000,r->vram+0x1000,0x2000);
+ memcpy(g_ppu->vram+0x1000,background->vram+0x1000,0x2000);
  memcpy(g_ppu->vram+0x5000,r->vram+0x5000,0x2000);
- g_ram[0x1c]=r->background.main;g_ram[0x1d]=r->background.sub;
- g_ram[0x99]=r->background.select;g_ram[0x9a]=r->background.math;
- memcpy(g_ram+0x9c,r->ram+0x9c,3);
- wr16(0xe0,sx+r->background.scroll[0]-r->background.scroll[1]);
- wr16(0xe6,sy+r->background.scroll[2]-r->background.scroll[3]);
+ g_ram[0x1c]=background->background.main;g_ram[0x1d]=background->background.sub;
+ g_ram[0x99]=background->background.select;g_ram[0x9a]=background->background.math;
+ memcpy(g_ram+0x9c,background->ram+0x9c,3);
+ wr16(0xe0,sx+background->background.scroll[0]-background->background.scroll[1]);
+ wr16(0xe6,sy+background->background.scroll[2]-background->background.scroll[3]);
  g_ppu->cgram[0]=r->palette[0];wr16(0xc300,r->palette[0]);wr16(0xc500,r->palette[0]);
  for(unsigned i=32;i<240;i++) {
   if(i>=0xd0&&i<0xe0)continue;
