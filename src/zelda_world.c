@@ -299,9 +299,21 @@ static unsigned dungeon_layer(const WorldArea*r,unsigned layer,int wx,int wy,uns
  *rank=p?(layer?(tile&0x2000?8:5):(tile&0x2000?9:6)):0;
  return p;
 }
+static const WorldArea *background_math_area(const WorldArea*r) {
+ /* Prologue rain and lightning are one live overlay. Independently decoded
+  * neighbors do not advance its weather handler; use the active storm's
+  * texture, scroll and blend state across the connected outdoor view. */
+ if(active_world==0 && g_ram[0xf3c5]<2 && !r->ram[0x1b]) {
+  unsigned id=native_area();
+  const WorldArea*live=id<ZW_AREAS?areas[id]:NULL;
+  if(live && live->valid && !live->ram[0x1b])return live;
+ }
+ return r;
+}
 static uint32_t background_math(const WorldArea*r,uint32_t rgb,unsigned layer,int wx,int wy) {
  if(layer==4)wy+=quake_background_y();
- const WorldBackground*b=&r->background;
+ const WorldArea*math_area=background_math_area(r);
+ const WorldBackground*b=&math_area->background;
  if(!(b->math&(1u<<layer)))return rgb;
  unsigned other=b->fixed;bool half=(b->math&0x40)!=0;
  if(b->select&2) {
@@ -326,10 +338,10 @@ static uint32_t background_math(const WorldArea*r,uint32_t rgb,unsigned layer,in
   }else if(b->sub&1) {
    unsigned x=(wx+b->scroll[0]-b->scroll[1])&511,y=(wy+b->scroll[2]-b->scroll[3])&511;
    unsigned tx=x>>3,ty=y>>3;
-   unsigned tile=r->vram[0x1000+(tx>>5)*0x400+(ty>>5)*0x800+(ty&31)*32+(tx&31)];
-   p=tile_color(r,tile,x&7,y&7);
+   unsigned tile=math_area->vram[0x1000+(tx>>5)*0x400+(ty>>5)*0x800+(ty&31)*32+(tx&31)];
+   p=tile_color(math_area,tile,x&7,y&7);
   }
-  if(p)other=background_palette(r,p);else half=false;
+  if(p)other=background_palette(math_area,p);else half=false;
  }
  unsigned result=0;
  for(unsigned c=0;c<3;c++) {
@@ -1841,7 +1853,7 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
    size_t source=(size_t)(y+camera_y-ay)*size+l+camera_x-ax,destination=(size_t)y*w+l;
    memcpy(canvas+destination,r->raster+source,(size_t)(rr-l)*4);
    memcpy(canvas_priority+destination,r->raster_priority+source,(size_t)(rr-l));
-   if(r->background.math&0x22)for(int x=l;x<rr;x++) {
+   if(background_math_area(r)->background.math&0x22)for(int x=l;x<rr;x++) {
     size_t i=(size_t)y*w+x;
     canvas[i]=background_math(r,canvas[i],canvas_priority[i]?1:5,x+camera_x,y+camera_y);
    }
