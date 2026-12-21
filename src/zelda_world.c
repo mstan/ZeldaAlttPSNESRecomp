@@ -4,6 +4,12 @@
  * Current milestone and limitations are recorded in docs/SEAMLESS-WORLD.md.
  */
 #include "zelda_world.h"
+#ifdef RECOMP_LAUNCHER
+#include "recomp_launcher.h"
+#ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
+#include "recomp_camera.h"
+#endif
+#endif
 #include "zelda_world_coordinates.h"
 #include "zelda_world_terrain.h"
 #include "zelda_dungeon_graph.h"
@@ -1680,9 +1686,11 @@ void ZeldaWorldFrameEnd(void) {
 }
 bool ZeldaWorldEvent(const SDL_Event *event) {
  if(!enabled)return false;
+#ifndef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
  if(event->type==SDL_MOUSEWHEEL&&event->wheel.y!=0&&!(SDL_GetModState()&KMOD_CTRL)) {
   zoom=clamp(zoom+(event->wheel.y<0?1:-1),1,8);return true;
  }
+#endif
  if((event->type==SDL_KEYDOWN||event->type==SDL_KEYUP)&&SNESRECOMP_SDL_EVENT_KEY(*event)==SDLK_F4&&
    !(SNESRECOMP_SDL_EVENT_MOD(*event)&(KMOD_CTRL|KMOD_SHIFT|KMOD_ALT|KMOD_GUI))) {
   if(event->type==SDL_KEYDOWN&&!event->key.repeat)atlas=!atlas;
@@ -1830,6 +1838,10 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
 }
 const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
     int dw,int dh,int *width,int *height) {
+#ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
+ zoom=recomp_camera_update(enabled&&!atlas&&projected_scene()&&
+     (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),3);
+#endif
  if(enabled&&projected_dungeon())return dungeon_present(dw,dh,width,height);
  if(!enabled||(active_world!=0&&active_world!=64)||(g_ram[0x10]!=9&&!overworld_inventory()&&!native_dialogue()&&!native_map_transition()&&!outdoor_iris()))return NULL;
  drawable_w=dw;drawable_h=dh;
