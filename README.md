@@ -2,6 +2,8 @@
 
 Widescreen, MSU-1 and the existing seamless-world view are available on the Mods page. World presentation and gameplay hooks remain title code.
 
+Use **Mods > Seamless World > Camera** to set zoom and edit controls. Wheel up, right stick up and = zoom in. Wheel down, right stick down and - zoom out. Reset with middle click, right stick left or number-row 0. Enable **Invert zoom controls** for the previous wheel direction.
+
 Clone recursively and use the engine build entry with the original ROM:
 
 ```sh

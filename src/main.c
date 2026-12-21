@@ -11,6 +11,16 @@
 #include "zelda_spc_player.h"
 #include <string.h>
 
+#ifdef RECOMP_LAUNCHER
+#include "recomp_launcher.h"
+#ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
+static void configure_camera(RecompLauncherCGameInfo *info) {
+  info->camera_zoom_feature = "seamless-world";
+  info->camera_zoom_pixel_base = 3;
+}
+#endif
+#endif
+
 extern const RtlGameInfo kSmwGameInfo;
 static void prepare_frame(int dw, int dh, int *width, int *height) {
   SnesWidescreenSettings settings = SNES_WIDESCREEN_DEFAULTS;
@@ -50,6 +60,9 @@ static void viewport(int fw, int fh, int dw, int dh, SnesDisplayViewport *out) {
 }
 int main(int argc, char **argv) {
   const SnesDesktopHostGame game = {
+#ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
+      .configure_launcher = configure_camera,
+#endif
       .display_name = "The Legend of Zelda: A Link to the Past",
       .window_title = "The Legend of Zelda: A Link to the Past",
       .launcher_title = "The Legend of Zelda: A Link to the Past", .region = "USA",
