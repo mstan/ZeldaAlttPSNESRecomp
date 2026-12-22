@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
       .expected_crc32_hex = SNESRECOMP_ROM_EXPECTED_CRC32,
       .game_id = SNESRECOMP_ROM_GAME_ID, .build_version = SNESRECOMP_BUILD_VERSION,
       .game_info = &kSmwGameInfo, .num_players = 1, .debug_port = 4380,
-      .sram_path = "saves/zelda.srm", .state_menu_hotkeys = 1,
+      .sram_path = "saves/zelda.srm",
       .rewind_settings = 1, .in_game_launcher = 1, .display_aspect_supported = 1,
       .shader_supported = 1, .widescreen_supported = 1, .native_widescreen = 1,
       .prepare_frame = prepare_frame, .begin_sim_frame = begin_frame,
