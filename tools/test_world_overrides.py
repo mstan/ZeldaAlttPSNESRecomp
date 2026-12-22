@@ -5,14 +5,67 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).parent))
+import apply_world_overrides as hooks
+
 SCRIPT = Path(__file__).with_name('apply_world_overrides.py')
+RETURN = ('  { uint16 _ret_s = cpu->S;  /* RTS pop hardware return frame */\n'
+          '    cpu->S += 2; RecompStackPop(); return 0; }\n')
+
+
+def complete(root, skip=()):
+    """Add every hooked routine the fixture leaves out, except skip, which the dispatch table shows as uncompiled."""
+    present = {m.group(1) for path in root.glob('*.c') for m in hooks.PATTERN.finditer(path.read_text())}
+    names = sorted((set(hooks.CALLS) | set(hooks.ENDS) | set(hooks.RETURN_HOOKS)) - present - set(skip))
+    (root / 'bank09_rest_v2.c').write_text('\n'.join(
+        f'RecompReturn {name}_M1X1(CpuState *cpu) {{\n{RETURN}}}' for name in names))
+    (root / 'dispatch_v2.c').write_text('\n'.join(
+        f'{{ 0x{hooks.INTERPRETED[name]:06X}u, {{ NULL, NULL, NULL, NULL }} }},'
+        for name in skip if name in hooks.INTERPRETED))
 
 
 class WorldOverridesTest(unittest.TestCase):
+    def test_missing_hook_stops_and_writes_nothing(self):
+        def attempt(skip, edit=None):
+            with tempfile.TemporaryDirectory(prefix='alttp-world-missing-') as directory:
+                root = Path(directory)
+                complete(root, skip)
+                if edit:
+                    edit(root)
+                before = {path: path.read_bytes() for path in root.glob('*.c')}
+                result = subprocess.run([sys.executable, str(SCRIPT), '--gen-dir', str(root)], capture_output=True, text=True)
+                same = before == {path: path.read_bytes() for path in root.glob('*.c')}
+                return result.returncode, result.stdout + result.stderr, same
+
+        code, text, _ = attempt(tuple(hooks.INTERPRETED))
+        self.assertEqual(code, 0, text)
+        for name in hooks.INTERPRETED:
+            self.assertIn(name, text)
+        self.assertEqual(attempt(())[0], 0)
+        code, text, same = attempt(('CreatePyramidHole',))
+        self.assertNotEqual(code, 0)
+        self.assertIn('CreatePyramidHole', text)
+        self.assertTrue(same)
+        # Listed as interpreted, but no proof in the dispatch table.
+        code, text, same = attempt(('Sprite_Main',), lambda root: (root / 'dispatch_v2.c').write_text(
+            '{ 0x068328u, { NULL, NULL, NULL, renamed_M1X1 } },'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('Sprite_Main', text)
+        self.assertTrue(same)
+        # The routine is there, but the generator words its return differently.
+        def reword(root):
+            path = root / 'bank09_rest_v2.c'
+            path.write_text(path.read_text().replace('RTS pop hardware return frame', 'return'))
+        code, text, same = attempt((), reword)
+        self.assertNotEqual(code, 0)
+        self.assertIn('Overworld_RevealSecret', text)
+        self.assertTrue(same)
+
     def test_pit_native_entry_all_widths(self):
         with tempfile.TemporaryDirectory(prefix='alttp-world-pits-') as directory:
             root=Path(directory);target=root/'bank1b_test_v2.c'
             target.write_text('\n'.join(f'RecompReturn Overworld_GetPitDestination_M{m}X{x}(CpuState *cpu) {{ original(); return 0; }}' for m in (0,1) for x in (0,1)))
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable,str(SCRIPT),'--gen-dir',str(root),*args],capture_output=True,text=True)
             self.assertNotEqual(run('--check').returncode,0)
@@ -31,6 +84,7 @@ class WorldOverridesTest(unittest.TestCase):
                 '  { uint16 _ret_s = cpu->S;  /* RTL pop hardware return frame */\n'
                 '    cpu->S += 3; RecompStackPop(); return 0; }\n}\n'
                 for name in names for m in (0,1) for x in (0,1)))
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable,str(SCRIPT),'--gen-dir',str(root),*args],capture_output=True,text=True)
             self.assertNotEqual(run('--check').returncode,0)
@@ -50,6 +104,7 @@ class WorldOverridesTest(unittest.TestCase):
                 '  { uint16 _ret_s = cpu->S;  /* RTS pop hardware return frame */\n'
                 '    cpu->S += 2; RecompStackPop(); return 0; }\n}\n'
                 for m in (0,1) for x in (0,1)))
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable,str(SCRIPT),'--gen-dir',str(root),*args],capture_output=True,text=True)
             self.assertNotEqual(run('--check').returncode,0)
@@ -73,6 +128,7 @@ class WorldOverridesTest(unittest.TestCase):
             item.write_text('\n'.join(
                 f'RecompReturn Link_ReceiveItem_M{m}X{x}(CpuState *cpu) {{ return 0; }}'
                 for m in (0,1) for x in (0,1)))
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable,str(SCRIPT),'--gen-dir',str(root),*args],
                                       capture_output=True,text=True)
@@ -90,7 +146,8 @@ class WorldOverridesTest(unittest.TestCase):
             root = Path(directory)
             source = '\n'.join(
                 f'RecompReturn {name}_M{m}X{x}(CpuState *cpu) {{\n  '+
-                ('RecompStackPop();\n  ' if name in ('Sprite_Main','Ancilla_Main','LinkOam_Main') else '')+'return 0;\n}'
+                ('RecompStackPop();\n  ' if name in ('Sprite_Main','Ancilla_Main','LinkOam_Main') else '')+
+                (RETURN if name == 'Ancilla_CheckSpriteCollision' else '')+'return 0;\n}'
                 for name in ('Sprite_ExecuteSingle', 'OverworldHandleTransitions', 'Sprite_Main', 'Sprite_HandleAbsorptionByPlayer', 'Bomb_CheckSpriteDamage', 'Medallion_CheckSpriteDamage', 'Ancilla_ExecuteOne', 'Ancilla_Main', 'Ancilla_CheckSpriteCollision', 'Overworld_UseEntrance', 'LinkOam_Main', 'Ancilla_CheckInitialTile_A', 'Overworld_OperateCameraScroll', 'Hookshot_ShouldIEvenBotherWithTiles', 'Unrelated')
                 for m in (0, 1) for x in (0, 1)
             )
@@ -106,6 +163,7 @@ class WorldOverridesTest(unittest.TestCase):
                 'RecompStackPopYield(); RecompStackPop(); return 0; }'
                 for m in (0, 1) for x in (0, 1)))
 
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable, str(SCRIPT), '--gen-dir', str(root), *args],
                                       capture_output=True, text=True)
@@ -137,6 +195,7 @@ class WorldOverridesTest(unittest.TestCase):
                 '  { uint16 _ret_s = cpu->S;  /* RTS pop hardware return frame */\n'
                 '    cpu->S += 2; RecompStackPop(); return 0; }\n}\n'
                 for name in names for m in (0, 1) for x in (0, 1)))
+            complete(root)
             def run(*args):
                 return subprocess.run([sys.executable, str(SCRIPT), '--gen-dir', str(root), *args],
                                       capture_output=True, text=True)
