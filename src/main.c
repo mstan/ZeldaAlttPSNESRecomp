@@ -36,7 +36,12 @@ static void prepare_frame(int dw, int dh, int *width, int *height) {
 }
 static void begin_frame(unsigned number) {
   (void)number;
-  if (g_ws_active) ZeldaConfigurePpuSideSpace();
+  if (g_ws_active) {
+    /* The PPU only writes the columns inside the current side margins. Clear
+     * the frame first, or the rest keeps the pixels of earlier frames. */
+    memset(g_ppu->renderBuffer, 0, (size_t)g_ppu->renderPitch * 224);
+    ZeldaConfigurePpuSideSpace();
+  }
   ZeldaWorldPrepareNativeHud();
 }
 static int world_event(const SDL_Event *event) { return ZeldaWorldEvent(event); }
