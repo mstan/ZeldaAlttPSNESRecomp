@@ -8,8 +8,12 @@
 #include "cpu_trace.h"
 #include "widescreen.h"  // g_ws_extra, PpuSetExtraSideSpace via snes/ppu.h
 #include "snes/interp_bridge.h"
+#include "snes/cart.h"
+#include "zelda_wide.h"
+#include "zelda_world.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #ifndef ZELDA_SCHEDULER_LLE
 #define ZELDA_SCHEDULER_LLE 0
 #endif
@@ -132,6 +136,203 @@ void ZeldaAdjustSpritePrepHorizontalCull(CpuState *cpu) {
     cpu->P &= (uint8)~0x01;
 }
 
+/* The picture of the current frame: which scenes it shows, and where. */
+static struct {
+  ZeldaWideView view;
+  int x, y, extra, bottom;
+  bool rows;        /* margins are set per row from `view` */
+  bool wave;        /* rows are shifted one by one */
+  bool spotlight;   /* the closing or opening circle is up */
+} s_wide;
+
+/* The room Link leaves through a door. By the time the scroll starts, the
+ * game has replaced half of its tilemap with the next room. */
+static struct {
+  bool valid;
+  uint64_t generation;
+  ZeldaSpan x, y;
+  uint16_t map[2][64 * 64];
+} s_left_room;
+
+/* Exits and entrances run the spotlight in modules of their own, over the
+ * scene that is still or already on screen. */
+static int ZwSceneModule(int main_module) {
+  switch (main_module) {
+    case 0x06: case 0x08:             /* loading, with the picture off */
+    case 0x0f: case 0x10:             /* spotlight closes, opens */
+    case 0x11: case 0x12:             /* falling into a dungeon, game over */
+      return ZW8(0x1b) ? 7 : 9;       /* player_is_indoors */
+    case 0x0e:                        /* a menu: the module it overlays */
+      return ZW8(0x10c);
+    default:
+      return main_module;
+  }
+}
+
+/* The light cone of a dark room is made for the 256-wide view. */
+static bool ZwLanternCone(void) {
+  return ZW8(0x458) && ZW8(0x1d);     /* hdr_dungeon_dark_with_lantern, TS_copy */
+}
+
+static ZeldaSpan ZwRoomSpan(int bounds, int fullsize) {
+  const int i = (fullsize >> 1) * 2;
+  return (ZeldaSpan){ZW16(bounds + i), ZW16(bounds + 4 + i)};
+}
+
+/* quadrant_fullsize_x/y as the game sets them after the scroll ($02B5E0). */
+static void ZwEnteredRoomSize(int *fullsize_x, int *fullsize_y) {
+  const uint8_t *flags = cart_getRomPtr(g_snes->cart, 0x02, 0xb5ac);
+  *fullsize_x = ZW8(0xa6);
+  *fullsize_y = ZW8(0xa7);
+  if (!flags) return;
+  const int f = flags[(ZW8(0x40e) | ZW8(0xa9) | ZW8(0xaa)) & 31];
+  *fullsize_x = ZW8(0x452) || !(f & (ZW8(0xa9) ? 2 : 1)) ? 2 : 0;
+  *fullsize_y = ZW8(0x453) || !(f & (ZW8(0xaa) ? 8 : 4)) ? 2 : 0;
+}
+
+static ZeldaSpan ZwAreaSpan(int first, int size) {
+  return (ZeldaSpan){first, first + size - 256};
+}
+
+/* The two tilemaps of a room, as 64 x 64 cells in reading order. */
+static unsigned ZwMapWord(int layer, int col, int row) {
+  return (PPU_bgTilemapAdr(g_ppu, layer) + ((row & 31) << 5 | (col & 31)) +
+          (col & 32 ? 0x400 : 0) + (row & 32 ? 0x800 : 0)) & 0x7fff;
+}
+
+static void ZwKeepRoomTiles(void) {
+  for (int layer = 0; layer < 2; layer++) {
+    if ((g_ppu->bgXsc[layer] & 3) != 3) {
+      s_left_room.valid = false;
+      return;
+    }
+    for (int row = 0; row < 64; row++)
+      for (int col = 0; col < 64; col++)
+        s_left_room.map[layer][row * 64 + col] =
+            g_ppu->vram[ZwMapWord(layer, col, row)];
+  }
+}
+
+static void ZwKeepRoom(void) {
+  s_left_room.valid = true;
+  ZwKeepRoomTiles();
+  s_left_room.x = ZwRoomSpan(0x608, ZW8(0xa6));
+  s_left_room.y = ZwRoomSpan(0x600, ZW8(0xa7));
+  s_left_room.generation = RtlStateGeneration();
+}
+
+/* The world position a 10-bit scroll register shows, near a known one. */
+static int ZwScrolledTo(int near_pos, int ppu) {
+  const int d = (ppu - near_pos) & 0x3ff;
+  return near_pos + (d & 0x200 ? d - 0x400 : d);
+}
+
+/* The picture still shows the last frame's scroll position. */
+static int ZwShownScroll(int wram, int ppu) {
+  const int shown = ZwScrolledTo(wram, ppu);
+  return abs(shown - wram) <= 16 ? shown : wram;
+}
+
+/* Finds the two scenes of a scroll. True when the rows need `s_wide.view`. */
+static bool ZwScrollView(int main_module, int submodule) {
+  const int x = ZwShownScroll(ZW16(0xe2), g_ppu->hScroll[1]);
+  const int y = ZwShownScroll(ZW16(0xe8), g_ppu->vScroll[1]);
+  ZeldaSpan ax, ay, bx, by;
+  if (main_module == 9 && submodule >= 1 && submodule <= 8 && ZW16(0x8a) < 128) {
+    /* The bounds change when the scroll has ended, the area number before. */
+    const uint8_t *heads = cart_getRomPtr(g_snes->cart, 0x02, 0xa5ec);
+    if (!heads) return false;
+    const int area = heads[ZW8(0x8a) & 63];
+    int size = 512;
+    for (int i = 0; i < 64; i++)
+      if (i != area && heads[i] == area) size = 1024;
+    ax = (ZeldaSpan){ZW16(0x604), ZW16(0x606)};
+    ay = (ZeldaSpan){ZW16(0x600), ZW16(0x602)};
+    bx = ZwAreaSpan((area & 7) * 512, size);
+    by = ZwAreaSpan((area >> 3) * 512, size);
+  } else if (main_module == 7 && (submodule == 1 || submodule == 2) &&
+             !ZwLanternCone() && s_left_room.valid &&
+             s_left_room.generation == RtlStateGeneration()) {
+    int fullsize_x, fullsize_y;
+    ZwEnteredRoomSize(&fullsize_x, &fullsize_y);
+    ax = s_left_room.x;
+    ay = s_left_room.y;
+    bx = ZwRoomSpan(0x608, fullsize_x);
+    by = ZwRoomSpan(0x600, fullsize_y);
+  } else if (main_module == 9 && submodule == 0x23) {
+    /* Magic mirror: every row waves, the area's edge with it. */
+    ax = bx = (ZeldaSpan){ZW16(0x604), ZW16(0x606)};
+    ay = by = (ZeldaSpan){ZW16(0x600), ZW16(0x602)};
+    s_wide.wave = true;
+  } else {
+    return false;
+  }
+  s_wide.view = ZeldaWideViewFor(ax, ay, bx, by, x, y);
+  s_wide.view.streamed = main_module == 9;
+  s_wide.x = x;
+  s_wide.y = y;
+  return true;
+}
+
+/* The game uploads the entered room in quarters, the far half only after the
+ * scroll, over the room being left. Give the side columns both rooms: the
+ * new one from the game's own room map in WRAM, the old one from our copy.
+ * Drawing memory only. */
+static const uint16_t *ZwDoorTiles(void) {
+  static uint16_t vram[0x8000];
+  /* Submodule 1 scrolls within one room: nothing is replaced. */
+  if (ZW8(0x10) != 7 || ZW8(0x11) != 2 || !s_wide.rows) return NULL;
+  for (int layer = 0; layer < 2; layer++)
+    if ((g_ppu->bgXsc[layer] & 3) != 3) return NULL;
+  memcpy(vram, g_ppu->vram, sizeof(vram));
+  for (int layer = 0; layer < 2; layer++) {
+    const int room = layer ? 0x2000 : 0x4000;   /* dung_bg2, dung_bg1 */
+    const int hs = g_ppu->hScroll[layer], vs = g_ppu->vScroll[layer];
+    for (int row = vs >> 3; row <= (vs + 224) >> 3; row++) {
+      const int world_y = s_wide.y + row * 8 + 4 - vs;
+      int left, right;
+      ZeldaWideRowMargins(&s_wide.view, s_wide.x, world_y, s_wide.extra,
+                          &left, &right);
+      for (int col = (hs - left) >> 3; col <= (hs + 255 + right) >> 3; col++) {
+        if (col >= hs >> 3 && col <= (hs + 255) >> 3) continue;
+        const int world_x = s_wide.x + col * 8 + 4 - hs;
+        const int cell = (row & 63) * 64 + (col & 63);
+        vram[ZwMapWord(layer, col, row)] =
+            ZeldaWideEntered(&s_wide.view, world_x, world_y)
+                ? (uint16_t)ZW16(room + cell * 2)
+                : s_left_room.map[layer][cell];
+      }
+    }
+  }
+  return vram;
+}
+
+/* The hardware window ends at the native picture; continue its circle over
+ * the sides, and over the status bar that stands there. */
+static void ZwCutSpotlightRow(int line, int win_left, int win_right) {
+  const int radius = ZW8(0x67c) + (ZW8(0x67e) ? -7 : 7);  /* already stepped */
+  const int width = 256 + 2 * g_ppu->extraLeftRight;
+  uint32_t *row = (uint32_t *)&g_ppu->renderBuffer[(line - 1) * g_ppu->renderPitch];
+  int left, right;
+  if (!ZeldaWideSpotlightRow(win_left, win_right,
+          ZW16(0x22) - ZW16(0xe2) + 8,
+          line - 1 - (ZW16(0x20) - ZW16(0xe8) + 12), radius, &left, &right)) {
+    left = width;
+    right = width;
+  }
+  left += g_ppu->extraFrameLeft;
+  right += g_ppu->extraFrameLeft + 1;
+  for (int x = 0; x < width; x++)
+    if (x < left || x >= right) row[x] = 0;
+}
+
+static bool ZwSpotlightShown(void) {
+  const int m = ZW8(0x10);
+  return (m == 0x0f || m == 0x10 || m == 0x12 || m == 0x06 || m == 0x08 ||
+          (m == 7 && ZW8(0x11) == 0x0f)) &&
+      IS_SCREEN_WINDOWED(g_ppu, 0, 1) && (GET_WINDOW_FLAGS(g_ppu, 1) & 3) == 3;
+}
+
 void ZeldaConfigurePpuSideSpace(void) {
   // Reimplementation of zelda3's ConfigurePpuSideSpace (snesrev/zelda3, MIT)
   // over the recomp's live WRAM. Derives the per-side visible margin from the
@@ -148,9 +349,9 @@ void ZeldaConfigurePpuSideSpace(void) {
 
   int main_module = ZW8(0x10);          // main_module_index   ($7E:0010)
   int submodule   = ZW8(0x11);          // submodule_index     ($7E:0011)
-  int mod = main_module;
-  if (mod == 14)                        // in a menu: use the module it overlays
-    mod = ZW8(0x10C);                   // saved_module_for_menu ($7E:010C)
+  // The seamless world view draws its own scene changes.
+  int mod = !ZeldaWorldEnabled() ? ZwSceneModule(main_module) :
+      main_module == 14 ? ZW8(0x10C) : main_module;
 
   int bg2hofs = ZW16(0xE2);             // BG2HOFS_copy2 (horiz scroll, $7E:00E2)
   int bg2vofs = ZW16(0xE8);             // BG2VOFS_copy2 (vert scroll,  $7E:00E8)
@@ -171,11 +372,8 @@ void ZeldaConfigurePpuSideSpace(void) {
     }
   } else if (mod == 7) {
     // Dungeon. room_bounds_x @ $7E:0608, room_bounds_y @ $7E:0600 (uint16 v[4]).
-    // Skip the horizontal widen while the dark-room lantern light cone is up
-    // (its mask is authored for the 256-wide view only).
-    int dark_lantern = ZW8(0x458);      // hdr_dungeon_dark_with_lantern
-    int ts_copy      = ZW8(0x1D);       // TS_copy
-    if (!(dark_lantern && ts_copy != 0)) {
+    // Skip the horizontal widen while the dark-room lantern light cone is up.
+    if (!ZwLanternCone()) {
       int qm = ZW8(0xA6) >> 1;          // quadrant_fullsize_x >> 1  (0 or 1)
       int bx_lo = ZW16(0x608 + qm * 2);         // room_bounds_x.v[qm]
       int bx_hi = ZW16(0x608 + (qm + 2) * 2);   // room_bounds_x.v[qm+2]
@@ -192,6 +390,18 @@ void ZeldaConfigurePpuSideSpace(void) {
   }
 
   PpuSetExtraSideSpace(g_ppu, extra_left, extra_right, extra_bottom);
+
+  memset(&s_wide, 0, sizeof(s_wide));
+  s_wide.extra = g_ws_extra;
+  s_wide.bottom = extra_bottom;
+  if (!ZeldaWorldEnabled()) {
+    s_wide.spotlight = ZwSpotlightShown();
+    s_wide.rows = ZwScrollView(main_module, submodule);
+    if (main_module == 7 && submodule == 0)
+      ZwKeepRoom();
+    else if (main_module == 7 && submodule == 2 && ZW8(0xb0) <= 4)
+      ZwKeepRoomTiles();                /* a shutter may still be moving */
+  }
 
   // --- Tier D: widescreen HUD split (self-contained; revert this block to ----
   // pluck it out). The BG3 status strip is 256-wide tilemap content that
@@ -211,6 +421,7 @@ void ZeldaConfigurePpuSideSpace(void) {
   // no OAM elements in the bar, so nothing is left behind. (snesrev/zelda3 +
   // xander-haj/Z3R HUD-rearrange concept; see IMPROVEMENTS.md.)
   bool gameplay_hud = main_module == 7 || main_module == 9 ||
+      (main_module != 14 && !ZeldaWorldEnabled() && (mod == 7 || mod == 9)) ||
       (main_module == 14 && submodule == 2 && (mod == 7 || mod == 9));
   if (gameplay_hud) {
     PpuSetWidescreenHudSplit(g_ppu, 64, 64, 160);
@@ -235,8 +446,20 @@ void ZeldaDrawPpuFrame(void) {
 
   int trigger = g_snes->vIrqEnabled ? g_snes->vTimer + 1 : -1;
 
+  const bool wide = g_ws_active && g_ppu->renderBuffer && PpuPixelsRequested();
+  if (wide) g_ppu->renderVram = ZwDoorTiles();
   for (int i = 0; i <= 224; i++) {
+    if (wide && s_wide.rows) {
+      int left, right;
+      const int x = s_wide.wave ? ZwScrolledTo(s_wide.x, g_ppu->hScroll[1])
+                                : s_wide.x;
+      ZeldaWideRowMargins(&s_wide.view, x, s_wide.y + i, s_wide.extra,
+                          &left, &right);
+      PpuSetExtraSideSpace(g_ppu, left, right, s_wide.bottom);
+    }
+    const int win_left = g_ppu->window1left, win_right = g_ppu->window1right;
     ppu_runLine(g_ppu, i);
+    if (wide && s_wide.spotlight && i) ZwCutSpotlightRow(i, win_left, win_right);
     SimpleHdma_DoLine(&hdma_chans[0]);
     SimpleHdma_DoLine(&hdma_chans[1]);
     SimpleHdma_DoLine(&hdma_chans[2]);
@@ -254,6 +477,7 @@ void ZeldaDrawPpuFrame(void) {
       trigger = g_snes->vIrqEnabled ? g_snes->vTimer + 1 : -1;
     }
   }
+  if (wide) g_ppu->renderVram = NULL;
 }
 
 static bool g_did_reset, g_first_frame_done;
