@@ -53,6 +53,18 @@ correctness regressions; do not gate the atlas on maintaining 60 FPS.
 Do not interpret implemented code, an atlas screenshot or an entrance load as
 a passed gameplay gate. Record failures and unverified content separately.
 
+## Zooming out indoors
+
+A room is 512x512 and holds up to four separate parts; houses and caves use one
+and leave the rest unused. Below 100% the view is the area the game's own camera
+can reach: `$0600`/`$0604` indexed by `$A7`, and `$0608`/`$060C` indexed by `$A6`
+(`Dungeon_HandleCamera`, $02:BA31). The game sets `$A6`/`$A7` from the room
+layout and from walls blown open ($02:B5DC). The zoom goes no wider than needed
+to show that area, and outside it is black. In a scroll between parts or rooms
+the edges travel with the native camera. 100%, zooming in and the F4 atlas do
+not use this. Code: `src/zelda_indoor_view.c`, `indoor_follow` in
+`src/zelda_world.c`; test: `alttp_indoor_view`.
+
 ## Sources and reuse
 
 The existing AOT/LLE runtime remains authoritative. Native area loading and

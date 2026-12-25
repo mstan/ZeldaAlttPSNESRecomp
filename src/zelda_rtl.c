@@ -173,13 +173,13 @@ static bool ZwLanternCone(void) {
   return ZW8(0x458) && ZW8(0x1d);     /* hdr_dungeon_dark_with_lantern, TS_copy */
 }
 
-static ZeldaSpan ZwRoomSpan(int bounds, int fullsize) {
+ZeldaSpan ZeldaRoomSpan(int bounds, int fullsize) {
   const int i = (fullsize >> 1) * 2;
   return (ZeldaSpan){ZW16(bounds + i), ZW16(bounds + 4 + i)};
 }
 
 /* quadrant_fullsize_x/y as the game sets them after the scroll ($02B5E0). */
-static void ZwEnteredRoomSize(int *fullsize_x, int *fullsize_y) {
+void ZeldaEnteredRoomSize(int *fullsize_x, int *fullsize_y) {
   const uint8_t *flags = cart_getRomPtr(g_snes->cart, 0x02, 0xb5ac);
   *fullsize_x = ZW8(0xa6);
   *fullsize_y = ZW8(0xa7);
@@ -215,8 +215,8 @@ static void ZwKeepRoomTiles(void) {
 static void ZwKeepRoom(void) {
   s_left_room.valid = true;
   ZwKeepRoomTiles();
-  s_left_room.x = ZwRoomSpan(0x608, ZW8(0xa6));
-  s_left_room.y = ZwRoomSpan(0x600, ZW8(0xa7));
+  s_left_room.x = ZeldaRoomSpan(kZeldaRoomLimitsX, ZW8(0xa6));
+  s_left_room.y = ZeldaRoomSpan(kZeldaRoomLimitsY, ZW8(0xa7));
   s_left_room.generation = RtlStateGeneration();
 }
 
@@ -253,11 +253,11 @@ static bool ZwScrollView(int main_module, int submodule) {
              !ZwLanternCone() && s_left_room.valid &&
              s_left_room.generation == RtlStateGeneration()) {
     int fullsize_x, fullsize_y;
-    ZwEnteredRoomSize(&fullsize_x, &fullsize_y);
+    ZeldaEnteredRoomSize(&fullsize_x, &fullsize_y);
     ax = s_left_room.x;
     ay = s_left_room.y;
-    bx = ZwRoomSpan(0x608, fullsize_x);
-    by = ZwRoomSpan(0x600, fullsize_y);
+    bx = ZeldaRoomSpan(kZeldaRoomLimitsX, fullsize_x);
+    by = ZeldaRoomSpan(kZeldaRoomLimitsY, fullsize_y);
   } else if (main_module == 9 && submodule == 0x23) {
     /* Magic mirror: every row waves, the area's edge with it. */
     ax = bx = (ZeldaSpan){ZW16(0x604), ZW16(0x606)};

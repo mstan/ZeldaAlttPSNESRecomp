@@ -13,6 +13,8 @@
 #include "zelda_world_coordinates.h"
 #include "zelda_world_terrain.h"
 #include "zelda_dungeon_graph.h"
+#include "zelda_indoor_view.h"
+#include "zelda_rtl.h"
 #include "common_rtl.h"
 #include "common_cpu_infra.h"
 #include "cpu_state.h"
@@ -70,7 +72,8 @@ static WorldArea *areas[ZW_AREAS];
 static ZeldaDungeonTopology dungeon_topology[ZD_ROOM_COUNT];
 static bool dungeon_topology_ready;
 static bool enabled, atlas;
-static int zoom=3, active_world=-1, camera_x, camera_y;
+enum { ZW_ZOOM_NORMAL=3 }; /* 100%: window pixels per game pixel */
+static int zoom=ZW_ZOOM_NORMAL, active_world=-1, camera_x, camera_y;
 static uint32_t *canvas;
 static uint8_t *canvas_priority;
 static size_t canvas_capacity;
@@ -1653,7 +1656,42 @@ static void select_interaction_context(void) {
  }
  last_area=(int)selected;interaction_context_changed=true;
 }
-static void dungeon_frame_end(void) {
+/* The part of the floor a zoomed-out view shows: what the game's own camera
+ * can reach now. Follows the guest frame by frame, but is presentation only. */
+static struct {
+ bool valid;
+ unsigned room;
+ uint64_t generation;
+ ZeldaSpan x,y;          /* limits before the current scroll between quadrants or rooms */
+ ZeldaIndoorArea shown;
+} indoor;
+static bool indoor_scroll(void) {return g_ram[0x10]==7&&(g_ram[0x11]==1||g_ram[0x11]==2);}
+static void indoor_follow(void) {
+ enum { STEP=8 };        /* a wall blown open joins two parts: widen, do not jump */
+ const unsigned room=rd16(0xa0);
+ const bool known=indoor.valid&&indoor.generation==RtlStateGeneration();
+ if(indoor_scroll()) {
+  const int x=(int16_t)rd16(0xe2),y=(int16_t)rd16(0xe8);
+  if(known) {
+   int full_x,full_y;ZeldaEnteredRoomSize(&full_x,&full_y);
+   indoor.shown=ZeldaIndoorBetween(indoor.x,indoor.y,ZeldaRoomSpan(kZeldaRoomLimitsX,full_x),
+     ZeldaRoomSpan(kZeldaRoomLimitsY,full_y),x,y);
+   indoor.room=room;
+  }else indoor.shown=ZeldaIndoorReach((ZeldaSpan){x,x},(ZeldaSpan){y,y});
+  return;
+ }
+ /* Falls, stairs and warps load the next room out of sight. Keep the last
+  * one until its picture is there too. */
+ if(known&&last_area!=(int)(ZW_OUTDOOR_AREAS+room))return;
+ indoor.x=ZeldaRoomSpan(kZeldaRoomLimitsX,g_ram[0xa6]);
+ indoor.y=ZeldaRoomSpan(kZeldaRoomLimitsY,g_ram[0xa7]);
+ const ZeldaIndoorArea reach=ZeldaIndoorReach(indoor.x,indoor.y);
+ indoor.shown=known&&indoor.room==room?ZeldaIndoorToward(indoor.shown,reach,STEP):reach;
+ indoor.room=room;indoor.generation=RtlStateGeneration();indoor.valid=true;
+}
+static void dungeon_step(void);
+static void dungeon_frame_end(void) {dungeon_step();indoor_follow();service_commands();}
+static void dungeon_step(void) {
  if(!dungeon_playable()) {
   /* Pressure plates, doors and entrance fades keep the expanded bounds.
    * A pending destination must not capture the previous room's tile buffer. */
@@ -1665,18 +1703,20 @@ static void dungeon_frame_end(void) {
    }
    if(last_area==(int)id&&areas[id]){collision_window=false;capture(id);areas[id]->populated=true;}
   }
-  service_commands();return;
+  return;
  }
  unsigned id=ZW_OUTDOOR_AREAS+rd16(0xa0);
  if(active_world!=ZW_OUTDOOR_AREAS){last_area=-1;live_pieces_valid=false;}
  if(!areas[id])areas[id]=calloc(1,sizeof(WorldArea));
- WorldArea*r=areas[id];if(!r){service_commands();return;}r->size=512;
+ WorldArea*r=areas[id];if(!r)return;r->size=512;
  if(last_area>=ZW_OUTDOOR_AREAS&&id!=(unsigned)last_area&&dungeon_restore_actors(id))handoffs++;
  collision_window=false;capture(id);r->populated=true;
  active_world=ZW_OUTDOOR_AREAS;last_area=(int)id;
  native_oam_x=rd16(0xe2);native_oam_y=rd16(0xe8);
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component(id-ZW_OUTDOOR_AREAS,rooms);
- int w=clamp(drawable_w/zoom,128,8192),h=clamp(drawable_h/zoom,96,10240);
+ /* Zoomed out shows no further rooms, so it wakes none either. */
+ int scale=zoom<ZW_ZOOM_NORMAL?ZW_ZOOM_NORMAL:zoom;
+ int w=clamp(drawable_w/scale,128,8192),h=clamp(drawable_h/scale,96,10240);
  int x=rd16(0x22),y=ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78]);
  uint64_t before=SDL_GetPerformanceCounter();
  for(unsigned i=0;i<n;i++) {
@@ -1684,7 +1724,6 @@ static void dungeon_frame_end(void) {
   if(next!=id&&(atlas||projectile_near_area(next)||(ax<x+w/2+512&&ax+512>x-w/2-512&&ay<y+h/2+512&&ay+512>y-h/2-512)))tick_area(next,true);
  }
  simulation_ms=(SDL_GetPerformanceCounter()-before)*1000.0/SDL_GetPerformanceFrequency();
- service_commands();
 }
 void ZeldaWorldFrameEnd(void) {
  ZeldaWorldSpawnEnd();
@@ -1874,6 +1913,12 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  if(active_world!=ZW_OUTDOOR_AREAS||last_area<ZW_OUTDOOR_AREAS||!projected_dungeon())return NULL;
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component((unsigned)last_area-ZW_OUTDOOR_AREAS,rooms);
  if(!n)return NULL;
+ const bool bounded=!atlas&&zoom<ZW_ZOOM_NORMAL;
+ if(bounded&&indoor_scroll()) {
+  /* A one-way door does not join the two rooms of a scroll in the graph. */
+  unsigned i=0;while(i<n&&rooms[i]!=rd16(0xa0))i++;
+  if(i==n&&n<ZD_ROOM_COUNT&&rd16(0xa0)<ZD_ROOM_COUNT)rooms[n++]=rd16(0xa0);
+ }
  int left=8192,top=10240,right=0,bottom=0;
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];int x=area_x(id),y=area_y(id);
@@ -1882,20 +1927,33 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  drawable_w=dw;drawable_h=dh;
  int w=atlas?right-left:clamp(dw/zoom,128,right-left);
  int h=atlas?bottom-top:clamp(dh/zoom,96,bottom-top);
+ int view_x=clamp((int)rd16(0x22)-w/2,left,right-w);
+ int view_y=clamp(ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78])-h/2,top,bottom-h);
+ if(atlas){view_x=left;view_y=top;}
+ if(bounded) {
+  if(!indoor.valid||indoor.generation!=RtlStateGeneration())indoor_follow();
+  const ZeldaIndoorArea a=indoor.shown;
+  const ZeldaIndoorView v=ZeldaIndoorViewFor(a,dw,dh,zoom,ZW_ZOOM_NORMAL,
+    rd16(0x22),ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78]));
+  w=v.width;h=v.height;view_x=v.x;view_y=v.y;
+  left=a.left;top=a.top;right=a.right;bottom=a.bottom;
+ }
  size_t count=(size_t)w*h;
  if(count>canvas_capacity) {
   uint32_t*p=realloc(canvas,count*4);if(!p)return NULL;canvas=p;
   uint8_t*q=realloc(canvas_priority,count);if(!q)return NULL;canvas_priority=q;canvas_capacity=count;
  }
  uint64_t before=SDL_GetPerformanceCounter();
- camera_x=atlas?left:clamp((int)rd16(0x22)-w/2,left,right-w);
- camera_y=atlas?top:clamp(ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78])-h/2,top,bottom-h);
+ camera_x=view_x;camera_y=view_y;
+ /* The part of the canvas inside the bounds; all of it unless zoomed out. */
+ const int in_l=clamp(left-camera_x,0,w),in_r=clamp(right-camera_x,0,w);
+ const int in_t=clamp(top-camera_y,0,h),in_b=clamp(bottom-camera_y,0,h);
  for(size_t i=0;i<count;i++)canvas[i]=0xff000000u;
  memset(canvas_priority,0,count);
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];int ax=area_x(id),ay=area_y(id);
   ay-=quake_background_y();
-  int l=clamp(ax-camera_x,0,w),t=clamp(ay-camera_y,0,h),r=clamp(ax+512-camera_x,0,w),b=clamp(ay+512-camera_y,0,h);
+  int l=clamp(ax-camera_x,in_l,in_r),t=clamp(ay-camera_y,in_t,in_b),r=clamp(ax+512-camera_x,in_l,in_r),b=clamp(ay+512-camera_y,in_t,in_b);
   if(l>=r||t>=b||!ensure(id))continue;
   WorldArea*area=areas[id];animate_area(area);rasterize(id);if(!area->raster||!area->raster_priority)continue;
   for(int y=t;y<b;y++) {
@@ -1906,6 +1964,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  unsigned active=native_area();
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];WorldArea*r=areas[id];if(!r||!r->valid)continue;
+  if(bounded&&(area_x(id)>=right||area_x(id)+512<=left||area_y(id)>=bottom||area_y(id)+512<=top))continue;
   if(id!=active||live_pieces_valid)for(unsigned j=r->piece_count;j--;)draw_piece(r,&r->pieces[j],w,h);
  }
  WorldArea*r=active<ZW_AREAS?areas[active]:NULL;
@@ -1916,6 +1975,12 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
   WorldPiece pieces[128];unsigned c=0;collect_oam(r,pieces,&c,native_oam_x,native_oam_y);
   for(unsigned i=c;i--;)draw_piece(r,&pieces[i],w,h);
  }
+ if(bounded)for(int y=0;y<h;y++) {
+  /* Actors may stand partly outside what is shown. */
+  uint32_t*row=canvas+(size_t)y*w;const int l=y<in_t||y>=in_b?w:in_l;
+  for(int x=0;x<l;x++)row[x]=0xff000000u;
+  for(int x=l==w?w:in_r;x<w;x++)row[x]=0xff000000u;
+ }
  draw_hud(w,h,dw,dh);picture_width=w;picture_height=h;*width=w;*height=h;
  render_ms=(SDL_GetPerformanceCounter()-before)*1000.0/SDL_GetPerformanceFrequency();return canvas;
 }
@@ -1923,7 +1988,7 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
     int dw,int dh,int *width,int *height) {
 #ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
  zoom=recomp_camera_update(enabled&&!atlas&&projected_scene()&&
-     (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),3);
+     (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),ZW_ZOOM_NORMAL);
 #endif
  if(!ZeldaWorldDrawsScene())return NULL;
  if(projected_dungeon())return dungeon_present(dw,dh,width,height);
