@@ -24,7 +24,9 @@ static void configure_camera(RecompLauncherCGameInfo *info) {
 extern const RtlGameInfo kSmwGameInfo;
 static void prepare_frame(int dw, int dh, int *width, int *height) {
   SnesWidescreenSettings settings = SNES_WIDESCREEN_DEFAULTS;
-  settings.enabled = g_config.widescreen;
+  /* The seamless world view projects from the 256-wide picture and fills the
+   * window by itself; Widescreen covers the scenes it leaves to the game. */
+  settings.enabled = g_config.widescreen && !ZeldaWorldDrawsScene();
   char aspect[16] = "fit";
   snes_mod_runtime_feature_option_value_c("zelda-alttp.enhancement.widescreen",
       "widescreen", "aspect", aspect, sizeof(aspect));

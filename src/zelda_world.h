@@ -9,6 +9,9 @@
 void ZeldaWorldEnable(void);
 void ZeldaWorldDisable(void);
 bool ZeldaWorldEnabled(void);
+/* The world view draws the current scene. Title, menus and special scenes
+ * keep the game's own picture, which Widescreen may widen. */
+bool ZeldaWorldDrawsScene(void);
 void ZeldaWorldReset(void);
 void ZeldaWorldHardwareReset(void);
 void ZeldaWorldFrameEnd(void);

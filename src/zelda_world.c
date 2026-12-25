@@ -1275,6 +1275,12 @@ static void tick_area(unsigned id,bool base) {
  for(WorldActorPool*p=areas[id]->pools;p;p=p->next)tick_pool(id,p);
 }
 bool ZeldaWorldEnabled(void){return enabled;}
+bool ZeldaWorldDrawsScene(void) {
+ if(!enabled)return false;
+ if(projected_dungeon())return active_world==ZW_OUTDOOR_AREAS&&last_area>=ZW_OUTDOOR_AREAS;
+ return (active_world==0||active_world==64)&&(g_ram[0x10]==9||overworld_inventory()||native_dialogue()||
+   native_map_transition()||outdoor_iris());
+}
 void ZeldaWorldEnable(void){enabled=true;}
 void ZeldaWorldDisable(void){enabled=false;ZeldaWorldReset();}
 void ZeldaWorldReset(void) {
@@ -1842,8 +1848,8 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
  zoom=recomp_camera_update(enabled&&!atlas&&projected_scene()&&
      (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),3);
 #endif
- if(enabled&&projected_dungeon())return dungeon_present(dw,dh,width,height);
- if(!enabled||(active_world!=0&&active_world!=64)||(g_ram[0x10]!=9&&!overworld_inventory()&&!native_dialogue()&&!native_map_transition()&&!outdoor_iris()))return NULL;
+ if(!ZeldaWorldDrawsScene())return NULL;
+ if(projected_dungeon())return dungeon_present(dw,dh,width,height);
  drawable_w=dw;drawable_h=dh;
  int w=atlas?ZW_WORLD:clamp(dw/zoom,128,ZW_WORLD),h=atlas?ZW_WORLD:clamp(dh/zoom,96,ZW_WORLD);
  size_t count=(size_t)w*h;

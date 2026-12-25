@@ -23,7 +23,3 @@ default_enabled = false
 [[plugin]]
 feature = "seamless-world"
 id = "zelda-alttp.seamless-world"
-
-[[plugin]]
-feature = "seamless-world"
-id = "zelda-alttp.display-mode"
