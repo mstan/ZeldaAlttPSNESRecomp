@@ -5,7 +5,8 @@ set(RECOMP_UI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/recomp-ui" CACHE PATH "recomp-ui
 include("${SNESRECOMP_ROOT}/cmake/SnesGame.cmake")
 snesrecomp_add_game(ZeldaALttPSNESRecomp TIER2
     SOURCES src/main.c src/zelda_00.c src/gen_stubs.c src/zelda_cpu_infra.c
-        src/zelda_world.c src/zelda_rtl.c src/zelda_wide.c src/zelda_spc_player.c
+        src/zelda_world.c src/zelda_rtl.c src/zelda_wide.c
+        src/zelda_indoor_view.c src/zelda_fade.c src/zelda_spc_player.c
         src/mods/zelda_widescreen_plugin.c src/mods/zelda_msu1_plugin.c
         src/mods/zelda_world_plugin.c
     DEFINITIONS SMW_DISABLE_LM=1)
@@ -42,6 +43,18 @@ if(BUILD_TESTING)
     target_include_directories(alttp_wide_transition_test PRIVATE src)
     target_compile_features(alttp_wide_transition_test PRIVATE c_std_11)
     add_test(NAME alttp_wide_transition COMMAND alttp_wide_transition_test)
+    add_executable(alttp_indoor_view_test tests/indoor_view_test.c src/zelda_indoor_view.c)
+    set_target_properties(alttp_indoor_view_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    target_include_directories(alttp_indoor_view_test PRIVATE src)
+    target_compile_features(alttp_indoor_view_test PRIVATE c_std_11)
+    add_test(NAME alttp_indoor_view COMMAND alttp_indoor_view_test)
+    add_executable(alttp_scene_fade_test tests/scene_fade_test.c src/zelda_fade.c)
+    set_target_properties(alttp_scene_fade_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    target_include_directories(alttp_scene_fade_test PRIVATE src)
+    target_compile_features(alttp_scene_fade_test PRIVATE c_std_11)
+    add_test(NAME alttp_scene_fade COMMAND alttp_scene_fade_test)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME alttp_world_generated_hooks
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_world_overrides.py")

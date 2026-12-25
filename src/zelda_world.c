@@ -13,6 +13,9 @@
 #include "zelda_world_coordinates.h"
 #include "zelda_world_terrain.h"
 #include "zelda_dungeon_graph.h"
+#include "zelda_indoor_view.h"
+#include "zelda_fade.h"
+#include "zelda_rtl.h"
 #include "common_rtl.h"
 #include "common_cpu_infra.h"
 #include "cpu_state.h"
@@ -62,13 +65,16 @@ typedef struct WorldArea {
   uint8_t obsel;
   WorldBackground background;
   bool valid, dirty, populated, raster_flash;
+  bool stale;             /* some terrain tiles below changed since the raster */
+  uint8_t stale_tiles[1024];
   WorldActorPool *pools;
 } WorldArea;
 static WorldArea *areas[ZW_AREAS];
 static ZeldaDungeonTopology dungeon_topology[ZD_ROOM_COUNT];
 static bool dungeon_topology_ready;
 static bool enabled, atlas;
-static int zoom=3, active_world=-1, camera_x, camera_y;
+enum { ZW_ZOOM_NORMAL=3 }; /* 100%: window pixels per game pixel */
+static int zoom=ZW_ZOOM_NORMAL, active_world=-1, camera_x, camera_y;
 static uint32_t *canvas;
 static uint8_t *canvas_priority;
 static size_t canvas_capacity;
@@ -358,6 +364,59 @@ static uint32_t background_math(const WorldArea*r,uint32_t rgb,unsigned layer,in
  }
  return color(result);
 }
+/* The outdoor overlay (rain, clouds, fog) as 512x512 colors, one 5-bit channel
+ * per byte. The top bit marks pixels whose sum is halved. Scrolling only moves
+ * where a row starts, so this changes with the overlay's tiles and colors. */
+static const uint32_t*outdoor_overlay(const WorldArea*m) {
+ static uint32_t pixels[512*512];
+ static struct {uint16_t vram[0x5000],palette[256],fixed;uint8_t select,sub,half,flash;bool valid;} key;
+ const WorldBackground*b=&m->background;
+ const uint8_t select=b->select&2,sub=b->sub&1,half=b->math&0x40;
+ if(key.valid&&key.fixed==b->fixed&&key.select==select&&key.sub==sub&&key.half==half&&key.flash==m->raster_flash&&
+    !memcmp(key.palette,m->palette,sizeof key.palette)&&!memcmp(key.vram,m->vram+0x1000,sizeof key.vram))return pixels;
+ key.valid=true;key.fixed=b->fixed;key.select=select;key.sub=sub;key.half=half;key.flash=m->raster_flash;
+ memcpy(key.palette,m->palette,sizeof key.palette);memcpy(key.vram,m->vram+0x1000,sizeof key.vram);
+ const uint32_t fixed=(uint32_t)(b->fixed&31)<<16|(uint32_t)(b->fixed>>5&31)<<8|(b->fixed>>10&31);
+ for(unsigned y=0;y<512;y++)for(unsigned x=0;x<512;x++) {
+  uint32_t c=fixed|(half&&!select?0x80000000u:0);
+  if(select&&sub) {
+   unsigned tx=x>>3,ty=y>>3,tile=m->vram[0x1000+(tx>>5)*0x400+(ty>>5)*0x800+(ty&31)*32+(tx&31)];
+   unsigned p=tile_color(m,tile,x&7,y&7);
+   if(p) {
+    p=background_palette(m,p);
+    c=(uint32_t)(p&31)<<16|(uint32_t)(p>>5&31)<<8|(p>>10&31)|(half?0x80000000u:0);
+   }
+  }
+  pixels[y*512+x]=c;
+ }
+ return pixels;
+}
+/* background_math for a row of outdoor terrain pixels. Bit 5 of each byte
+ * catches the carry or borrow; the loops are plain so that they vectorize. */
+static void outdoor_math_row(const WorldArea*m,const uint32_t*overlay,uint32_t*restrict pixels,
+    const uint8_t*restrict priority,int n,int wx,int wy) {
+ const WorldBackground*b=&m->background;
+ const uint32_t solid=b->math&2?~0u:0,backdrop=b->math&32?~0u:0;
+ const uint32_t*row=overlay+(size_t)((unsigned)(wy+b->scroll[2]-b->scroll[3])&511)*512;
+ for(int x=0;x<n;) {
+  const unsigned u=(unsigned)(wx+x+b->scroll[0]-b->scroll[1])&511;
+  const int run=n-x<(int)(512-u)?n-x:(int)(512-u);
+  const uint32_t*restrict over=row+u;uint32_t*restrict to=pixels+x;const uint8_t*restrict above=priority+x;
+  if(b->math&0x80)for(int i=0;i<run;i++) {
+   const uint32_t half=0u-(over[i]>>31),use=above[i]?solid:backdrop;
+   uint32_t sum=((to[i]>>3&0x1f1f1f)|0x202020)-(over[i]&0x1f1f1f),keep=sum>>5&0x010101;
+   sum&=(keep<<5)-keep;
+   sum=(sum&~half)|(sum>>1&0x0f0f0f&half);
+   to[i]=(to[i]&~use)|((0xff000000u|sum<<3|(sum>>2&0x070707))&use);
+  }else for(int i=0;i<run;i++) {
+   const uint32_t half=0u-(over[i]>>31),use=above[i]?solid:backdrop;
+   uint32_t sum=(to[i]>>3&0x1f1f1f)+(over[i]&0x1f1f1f),carry=sum>>5&0x010101;
+   sum=((sum|((carry<<5)-carry))&0x1f1f1f&~half)|(sum>>1&0x1f1f1f&half);
+   to[i]=(to[i]&~use)|((0xff000000u|sum<<3|(sum>>2&0x070707))&use);
+  }
+  x+=run;
+ }
+}
 static uint32_t tile_pixel(const WorldArea *r,unsigned tile,unsigned x,unsigned y,uint8_t*priority) {
  if(tile&0x4000)x=7-x;if(tile&0x8000)y=7-y;
  unsigned adr=(0x2000+(tile&1023)*16+y)&0x7fff;
@@ -369,12 +428,23 @@ static uint32_t tile_pixel(const WorldArea *r,unsigned tile,unsigned x,unsigned 
  *priority=p?(tile&0x2000?3:2):0;
  return color(background_palette(r,p?((tile>>10)&7)*16+p:0));
 }
+static void clear_stale(WorldArea*r) {
+ if(r->stale)memset(r->stale_tiles,0,sizeof r->stale_tiles);
+ r->stale=false;
+}
 static void rasterize(unsigned id) {
  WorldArea *r=areas[id];if(!r)return;
  bool flash=native_background_flash();if(flash!=r->raster_flash){r->raster_flash=flash;r->dirty=true;}
  int dx,dy,qx,qy;uint64_t lamp=lamp_projection(r,&dx,&dy,&qx,&qy);
  if(lamp!=r->raster_lamp){r->raster_lamp=lamp;r->dirty=true;}
- if(!r->dirty)return;
+ if(!r->dirty&&r->stale&&id>=ZW_OUTDOOR_AREAS) {
+  /* Dungeon pixels blend two layers; redraw the room if it shows a new tile. */
+  for(unsigned i=0;i<4096&&!r->dirty;i++)
+   r->dirty=r->stale_tiles[r->tiles[i]&1023]||
+     r->stale_tiles[(r->ram[0x4000+i*2]|r->ram[0x4001+i*2]<<8)&1023];
+ }
+ if(!r->dirty&&(!r->stale||id>=ZW_OUTDOOR_AREAS)){clear_stale(r);return;}
+ const bool all=r->dirty||!r->raster||!r->raster_priority;
  unsigned size=r->size;
  if(!r->raster)r->raster=malloc((size_t)size*size*4);
  if(!r->raster_priority)r->raster_priority=malloc((size_t)size*size);
@@ -390,7 +460,7 @@ static void rasterize(unsigned id) {
    r->raster_priority[i]=best?(best>=8?3:2):0;
    r->raster[i]=background_math(r,color(background_palette(r,pixel)),selected,(int)x+area_x(id),(int)y+area_y(id));
   }
-  r->dirty=false;return;
+  r->dirty=false;clear_stale(r);return;
  }
  for(unsigned my=0;my<size/16;my++)for(unsigned mx=0;mx<size/16;mx++) {
   unsigned mt=r->tiles[my*64+mx];
@@ -398,13 +468,14 @@ static void rasterize(unsigned id) {
   const uint8_t *def=RomPtr(0x0f8000+mt*8);
   for(unsigned q=0;q<4;q++) {
    unsigned tile=def[q*2]|def[q*2+1]<<8;
+   if(!all&&!r->stale_tiles[tile&1023])continue;
    for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++) {
     size_t i=(my*16+(q>>1)*8+y)*size+mx*16+(q&1)*8+x;
     r->raster[i]=tile_pixel(r,tile,x,y,&r->raster_priority[i]);
    }
   }
  }
- r->dirty=false;
+ r->dirty=false;clear_stale(r);
 }
 /* Outdoor native actor fields, including the word-sized authored spawn ID.
  * Portals and held actors travel in the live CPU context; cached pools must
@@ -464,12 +535,21 @@ static uint8_t* target_ram(const ArrowTarget*t) {
 static void restore_mirrored_actor(void) {
  if(mirrored_slot>=0){write_actor(g_ram,(unsigned)mirrored_slot,&mirrored_actor);mirrored_slot=-1;}
 }
+/* Terrain draws from 1024 tiles at $2000. Everything else in VRAM, such as
+ * Link's own animation, leaves the raster valid. */
+#define ZW_TILES 0x2000
+static void stale_tiles(WorldArea*r,unsigned first,unsigned count,const void*tiles) {
+ const uint16_t*from=tiles;const uint16_t*to=r->vram+ZW_TILES+first*16;
+ if(!memcmp(to,from,count*32))return;
+ for(unsigned i=0;i<count;i++)if(memcmp(to+i*16,from+i*16,32))r->stale_tiles[first+i]=1;
+ r->stale=true;
+}
 static void capture(unsigned id) {
  WorldArea *r=areas[id];
  if((((id>=ZW_OUTDOOR_AREAS)||!collision_window)&&memcmp(r->tiles,g_ram+0x2000,8192))||
     (id>=ZW_OUTDOOR_AREAS&&memcmp(r->ram+0x4000,g_ram+0x4000,8192))||
-    memcmp(r->vram,g_ppu->vram,sizeof r->vram)||
-    memcmp(r->palette,g_ppu->cgram,sizeof r->palette))r->dirty=true;
+    memcmp(r->palette,g_ppu->cgram,sizeof r->palette/2))r->dirty=true;
+ stale_tiles(r,0,1024,g_ppu->vram+ZW_TILES);
  memcpy(r->ram,g_ram,sizeof r->ram);
  if(r->populated&&id<ZW_OUTDOOR_AREAS)remove_cached_travelers(r->ram);
  if(id>=ZW_OUTDOOR_AREAS||!collision_window)memcpy(r->tiles,g_ram+0x2000,sizeof r->tiles);
@@ -1275,6 +1355,12 @@ static void tick_area(unsigned id,bool base) {
  for(WorldActorPool*p=areas[id]->pools;p;p=p->next)tick_pool(id,p);
 }
 bool ZeldaWorldEnabled(void){return enabled;}
+bool ZeldaWorldDrawsScene(void) {
+ if(!enabled)return false;
+ if(projected_dungeon())return active_world==ZW_OUTDOOR_AREAS&&last_area>=ZW_OUTDOOR_AREAS;
+ return (active_world==0||active_world==64)&&(g_ram[0x10]==9||overworld_inventory()||native_dialogue()||
+   native_map_transition()||outdoor_iris());
+}
 void ZeldaWorldEnable(void){enabled=true;}
 void ZeldaWorldDisable(void){enabled=false;ZeldaWorldReset();}
 void ZeldaWorldReset(void) {
@@ -1571,7 +1657,42 @@ static void select_interaction_context(void) {
  }
  last_area=(int)selected;interaction_context_changed=true;
 }
-static void dungeon_frame_end(void) {
+/* The part of the floor the view shows: what the game's own camera can reach
+ * now. Follows the guest frame by frame, but is presentation only. */
+static struct {
+ bool valid;
+ unsigned room;
+ uint64_t generation;
+ ZeldaSpan x,y;          /* limits before the current scroll between quadrants or rooms */
+ ZeldaIndoorArea shown;
+} indoor;
+static bool indoor_scroll(void) {return g_ram[0x10]==7&&(g_ram[0x11]==1||g_ram[0x11]==2);}
+static void indoor_follow(void) {
+ enum { STEP=8 };        /* a wall blown open joins two parts: widen, do not jump */
+ const unsigned room=rd16(0xa0);
+ const bool known=indoor.valid&&indoor.generation==RtlStateGeneration();
+ if(indoor_scroll()) {
+  const int x=(int16_t)rd16(0xe2),y=(int16_t)rd16(0xe8);
+  if(known) {
+   int full_x,full_y;ZeldaEnteredRoomSize(&full_x,&full_y);
+   indoor.shown=ZeldaIndoorBetween(indoor.x,indoor.y,ZeldaRoomSpan(kZeldaRoomLimitsX,full_x),
+     ZeldaRoomSpan(kZeldaRoomLimitsY,full_y),x,y);
+   indoor.room=room;
+  }else indoor.shown=ZeldaIndoorReach((ZeldaSpan){x,x},(ZeldaSpan){y,y});
+  return;
+ }
+ /* Falls, stairs and warps load the next room out of sight. Keep the last
+  * one until its picture is there too. */
+ if(known&&last_area!=(int)(ZW_OUTDOOR_AREAS+room))return;
+ indoor.x=ZeldaRoomSpan(kZeldaRoomLimitsX,g_ram[0xa6]);
+ indoor.y=ZeldaRoomSpan(kZeldaRoomLimitsY,g_ram[0xa7]);
+ const ZeldaIndoorArea reach=ZeldaIndoorReach(indoor.x,indoor.y);
+ indoor.shown=known&&indoor.room==room?ZeldaIndoorToward(indoor.shown,reach,STEP):reach;
+ indoor.room=room;indoor.generation=RtlStateGeneration();indoor.valid=true;
+}
+static void dungeon_step(void);
+static void dungeon_frame_end(void) {dungeon_step();indoor_follow();service_commands();}
+static void dungeon_step(void) {
  if(!dungeon_playable()) {
   /* Pressure plates, doors and entrance fades keep the expanded bounds.
    * A pending destination must not capture the previous room's tile buffer. */
@@ -1583,18 +1704,20 @@ static void dungeon_frame_end(void) {
    }
    if(last_area==(int)id&&areas[id]){collision_window=false;capture(id);areas[id]->populated=true;}
   }
-  service_commands();return;
+  return;
  }
  unsigned id=ZW_OUTDOOR_AREAS+rd16(0xa0);
  if(active_world!=ZW_OUTDOOR_AREAS){last_area=-1;live_pieces_valid=false;}
  if(!areas[id])areas[id]=calloc(1,sizeof(WorldArea));
- WorldArea*r=areas[id];if(!r){service_commands();return;}r->size=512;
+ WorldArea*r=areas[id];if(!r)return;r->size=512;
  if(last_area>=ZW_OUTDOOR_AREAS&&id!=(unsigned)last_area&&dungeon_restore_actors(id))handoffs++;
  collision_window=false;capture(id);r->populated=true;
  active_world=ZW_OUTDOOR_AREAS;last_area=(int)id;
  native_oam_x=rd16(0xe2);native_oam_y=rd16(0xe8);
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component(id-ZW_OUTDOOR_AREAS,rooms);
- int w=clamp(drawable_w/zoom,128,8192),h=clamp(drawable_h/zoom,96,10240);
+ /* Zooming out shows no further rooms, so it wakes none either. */
+ int scale=zoom<ZW_ZOOM_NORMAL?ZW_ZOOM_NORMAL:zoom;
+ int w=clamp(drawable_w/scale,128,8192),h=clamp(drawable_h/scale,96,10240);
  int x=rd16(0x22),y=ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78]);
  uint64_t before=SDL_GetPerformanceCounter();
  for(unsigned i=0;i<n;i++) {
@@ -1602,7 +1725,6 @@ static void dungeon_frame_end(void) {
   if(next!=id&&(atlas||projectile_near_area(next)||(ax<x+w/2+512&&ax+512>x-w/2-512&&ay<y+h/2+512&&ay+512>y-h/2-512)))tick_area(next,true);
  }
  simulation_ms=(SDL_GetPerformanceCounter()-before)*1000.0/SDL_GetPerformanceFrequency();
- service_commands();
 }
 void ZeldaWorldFrameEnd(void) {
  ZeldaWorldSpawnEnd();
@@ -1784,35 +1906,50 @@ static void animate_area(WorldArea*r) {
  if(source!=0xa680&&source!=0xaa80&&source!=0xae80)return;
  unsigned destination=r->ram[0x1b]?0x3b00:0x3c00;
  if(memcmp(r->vram+destination,r->ram+source,0x400)) {
-  memcpy(r->vram+destination,r->ram+source,0x400);r->dirty=true;
+  stale_tiles(r,(destination-ZW_TILES)/16,32,r->ram+source);
+  memcpy(r->vram+destination,r->ram+source,0x400);
  }
 }
 static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  if(active_world!=ZW_OUTDOOR_AREAS||last_area<ZW_OUTDOOR_AREAS||!projected_dungeon())return NULL;
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component((unsigned)last_area-ZW_OUTDOOR_AREAS,rooms);
  if(!n)return NULL;
+ if(!atlas&&indoor_scroll()) {
+  /* A one-way door does not join the two rooms of a scroll in the graph. */
+  unsigned i=0;while(i<n&&rooms[i]!=rd16(0xa0))i++;
+  if(i==n&&n<ZD_ROOM_COUNT&&rd16(0xa0)<ZD_ROOM_COUNT)rooms[n++]=rd16(0xa0);
+ }
  int left=8192,top=10240,right=0,bottom=0;
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];int x=area_x(id),y=area_y(id);
   if(x<left)left=x;if(y<top)top=y;if(x+512>right)right=x+512;if(y+512>bottom)bottom=y+512;
  }
  drawable_w=dw;drawable_h=dh;
- int w=atlas?right-left:clamp(dw/zoom,128,right-left);
- int h=atlas?bottom-top:clamp(dh/zoom,96,bottom-top);
+ int w=right-left,h=bottom-top,view_x=left,view_y=top;
+ if(!atlas) {
+  if(!indoor.valid||indoor.generation!=RtlStateGeneration())indoor_follow();
+  const ZeldaIndoorArea a=indoor.shown;
+  const ZeldaIndoorView v=ZeldaIndoorViewFor(a,dw,dh,zoom,ZW_ZOOM_NORMAL,
+    rd16(0x22),ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78]));
+  w=v.width;h=v.height;view_x=v.x;view_y=v.y;
+  left=a.left;top=a.top;right=a.right;bottom=a.bottom;
+ }
  size_t count=(size_t)w*h;
  if(count>canvas_capacity) {
   uint32_t*p=realloc(canvas,count*4);if(!p)return NULL;canvas=p;
   uint8_t*q=realloc(canvas_priority,count);if(!q)return NULL;canvas_priority=q;canvas_capacity=count;
  }
  uint64_t before=SDL_GetPerformanceCounter();
- camera_x=atlas?left:clamp((int)rd16(0x22)-w/2,left,right-w);
- camera_y=atlas?top:clamp(ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78])-h/2,top,bottom-h);
+ camera_x=view_x;camera_y=view_y;
+ /* The part of the canvas inside the bounds; all of it in the atlas. */
+ const int in_l=clamp(left-camera_x,0,w),in_r=clamp(right-camera_x,0,w);
+ const int in_t=clamp(top-camera_y,0,h),in_b=clamp(bottom-camera_y,0,h);
  for(size_t i=0;i<count;i++)canvas[i]=0xff000000u;
  memset(canvas_priority,0,count);
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];int ax=area_x(id),ay=area_y(id);
   ay-=quake_background_y();
-  int l=clamp(ax-camera_x,0,w),t=clamp(ay-camera_y,0,h),r=clamp(ax+512-camera_x,0,w),b=clamp(ay+512-camera_y,0,h);
+  int l=clamp(ax-camera_x,in_l,in_r),t=clamp(ay-camera_y,in_t,in_b),r=clamp(ax+512-camera_x,in_l,in_r),b=clamp(ay+512-camera_y,in_t,in_b);
   if(l>=r||t>=b||!ensure(id))continue;
   WorldArea*area=areas[id];animate_area(area);rasterize(id);if(!area->raster||!area->raster_priority)continue;
   for(int y=t;y<b;y++) {
@@ -1823,6 +1960,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  unsigned active=native_area();
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];WorldArea*r=areas[id];if(!r||!r->valid)continue;
+  if(!atlas&&(area_x(id)>=right||area_x(id)+512<=left||area_y(id)>=bottom||area_y(id)+512<=top))continue;
   if(id!=active||live_pieces_valid)for(unsigned j=r->piece_count;j--;)draw_piece(r,&r->pieces[j],w,h);
  }
  WorldArea*r=active<ZW_AREAS?areas[active]:NULL;
@@ -1833,6 +1971,13 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
   WorldPiece pieces[128];unsigned c=0;collect_oam(r,pieces,&c,native_oam_x,native_oam_y);
   for(unsigned i=c;i--;)draw_piece(r,&pieces[i],w,h);
  }
+ if(!atlas)for(int y=0;y<h;y++) {
+  /* Actors may stand partly outside what is shown. */
+  uint32_t*row=canvas+(size_t)y*w;const int l=y<in_t||y>=in_b?w:in_l;
+  for(int x=0;x<l;x++)row[x]=0xff000000u;
+  for(int x=l==w?w:in_r;x<w;x++)row[x]=0xff000000u;
+ }
+ ZeldaSceneFade(canvas,count,ZeldaSceneBrightness(g_ram,false));
  draw_hud(w,h,dw,dh);picture_width=w;picture_height=h;*width=w;*height=h;
  render_ms=(SDL_GetPerformanceCounter()-before)*1000.0/SDL_GetPerformanceFrequency();return canvas;
 }
@@ -1840,10 +1985,10 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
     int dw,int dh,int *width,int *height) {
 #ifdef RECOMP_LAUNCHER_HAS_CAMERA_ZOOM
  zoom=recomp_camera_update(enabled&&!atlas&&projected_scene()&&
-     (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),3);
+     (g_ram[0x10]==7||g_ram[0x10]==9)&&!native_dialogue()&&!native_map_transition(),ZW_ZOOM_NORMAL);
 #endif
- if(enabled&&projected_dungeon())return dungeon_present(dw,dh,width,height);
- if(!enabled||(active_world!=0&&active_world!=64)||(g_ram[0x10]!=9&&!overworld_inventory()&&!native_dialogue()&&!native_map_transition()&&!outdoor_iris()))return NULL;
+ if(!ZeldaWorldDrawsScene())return NULL;
+ if(projected_dungeon())return dungeon_present(dw,dh,width,height);
  drawable_w=dw;drawable_h=dh;
  int w=atlas?ZW_WORLD:clamp(dw/zoom,128,ZW_WORLD),h=atlas?ZW_WORLD:clamp(dh/zoom,96,ZW_WORLD);
  size_t count=(size_t)w*h;
@@ -1864,14 +2009,13 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
   int rr=clamp(ax+size-camera_x,0,w),bb=clamp(ay+size-camera_y,0,h);
   if(l>=rr||t>=bb||!ensure(id))continue;
   WorldArea*r=areas[id];animate_area(r);rasterize(id);if(!r->raster||!r->raster_priority)continue;
+  const WorldArea*math_area=background_math_area(r);
+  const uint32_t*overlay=math_area->background.math&0x22?outdoor_overlay(math_area):NULL;
   for(int y=t;y<bb;y++) {
    size_t source=(size_t)(y+camera_y-ay)*size+l+camera_x-ax,destination=(size_t)y*w+l;
    memcpy(canvas+destination,r->raster+source,(size_t)(rr-l)*4);
    memcpy(canvas_priority+destination,r->raster_priority+source,(size_t)(rr-l));
-   if(background_math_area(r)->background.math&0x22)for(int x=l;x<rr;x++) {
-    size_t i=(size_t)y*w+x;
-    canvas[i]=background_math(r,canvas[i],canvas_priority[i]?1:5,x+camera_x,y+camera_y);
-   }
+   if(overlay)outdoor_math_row(math_area,overlay,canvas+destination,canvas_priority+destination,rr-l,l+camera_x,y+camera_y);
   }
  }
  unsigned active_id=owner(rd16(0x8a));
@@ -1898,11 +2042,7 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
   /* Fade the expanded scene while the original X-map changes modes. Its
    * stale BG1/2 tilemap is never displayed during the transition. BG3 is
    * already brightness-resolved by native scanout and is composed afterward. */
-  unsigned brightness=(g_ram[0x13]&0x80)?0:g_ram[0x13]&15;
-  if(brightness<15)for(size_t i=0;i<count;i++) {
-   uint32_t p=canvas[i];unsigned r=((p>>16)&255)*brightness/15,g=((p>>8)&255)*brightness/15,b=(p&255)*brightness/15;
-   canvas[i]=0xff000000u|(r<<16)|(g<<8)|b;
-  }
+  ZeldaSceneFade(canvas,count,ZeldaSceneBrightness(g_ram,true));
  }
  draw_hud(w,h,dw,dh);
  if(outdoor_iris()&&(g_ram[0x1e]&0x16)) {
