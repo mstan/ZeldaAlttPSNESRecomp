@@ -62,7 +62,7 @@ static int present_world(const uint8_t *field, int width, int height,
   return 1;
 }
 static void viewport(int fw, int fh, int dw, int dh, SnesDisplayViewport *out) {
-  if (ZeldaWorldEnabled())
+  if (ZeldaWorldDrawsScene())
     *out = SnesDisplayAspect_FitViewport((double)fw / fh, dw, dh);
 }
 int main(int argc, char **argv) {
