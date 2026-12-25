@@ -14,6 +14,7 @@
 #include "zelda_world_terrain.h"
 #include "zelda_dungeon_graph.h"
 #include "zelda_indoor_view.h"
+#include "zelda_fade.h"
 #include "zelda_rtl.h"
 #include "common_rtl.h"
 #include "common_cpu_infra.h"
@@ -1976,6 +1977,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
   for(int x=0;x<l;x++)row[x]=0xff000000u;
   for(int x=l==w?w:in_r;x<w;x++)row[x]=0xff000000u;
  }
+ ZeldaSceneFade(canvas,count,ZeldaSceneBrightness(g_ram,false));
  draw_hud(w,h,dw,dh);picture_width=w;picture_height=h;*width=w;*height=h;
  render_ms=(SDL_GetPerformanceCounter()-before)*1000.0/SDL_GetPerformanceFrequency();return canvas;
 }
@@ -2040,11 +2042,7 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
   /* Fade the expanded scene while the original X-map changes modes. Its
    * stale BG1/2 tilemap is never displayed during the transition. BG3 is
    * already brightness-resolved by native scanout and is composed afterward. */
-  unsigned brightness=(g_ram[0x13]&0x80)?0:g_ram[0x13]&15;
-  if(brightness<15)for(size_t i=0;i<count;i++) {
-   uint32_t p=canvas[i];unsigned r=((p>>16)&255)*brightness/15,g=((p>>8)&255)*brightness/15,b=(p&255)*brightness/15;
-   canvas[i]=0xff000000u|(r<<16)|(g<<8)|b;
-  }
+  ZeldaSceneFade(canvas,count,ZeldaSceneBrightness(g_ram,true));
  }
  draw_hud(w,h,dw,dh);
  if(outdoor_iris()&&(g_ram[0x1e]&0x16)) {

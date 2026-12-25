@@ -67,6 +67,11 @@ scroll between parts or rooms the edges travel with the native camera. The F4
 atlas still shows the whole floor. Code: `src/zelda_indoor_view.c`,
 `indoor_follow` in `src/zelda_world.c`; test: `alttp_indoor_view`.
 
+The game loads a room with the screen off (`$13` = `$80`), one frame before its
+palette reaches the PPU. The indoor view follows `$13` like the outdoor
+transitions do, or that frame shows the new room in the old scene's colors.
+Code: `src/zelda_fade.c`; test: `alttp_scene_fade`.
+
 ## Sources and reuse
 
 The existing AOT/LLE runtime remains authoritative. Native area loading and
