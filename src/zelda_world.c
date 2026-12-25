@@ -62,6 +62,8 @@ typedef struct WorldArea {
   uint8_t obsel;
   WorldBackground background;
   bool valid, dirty, populated, raster_flash;
+  bool stale;             /* some terrain tiles below changed since the raster */
+  uint8_t stale_tiles[1024];
   WorldActorPool *pools;
 } WorldArea;
 static WorldArea *areas[ZW_AREAS];
@@ -358,6 +360,59 @@ static uint32_t background_math(const WorldArea*r,uint32_t rgb,unsigned layer,in
  }
  return color(result);
 }
+/* The outdoor overlay (rain, clouds, fog) as 512x512 colors, one 5-bit channel
+ * per byte. The top bit marks pixels whose sum is halved. Scrolling only moves
+ * where a row starts, so this changes with the overlay's tiles and colors. */
+static const uint32_t*outdoor_overlay(const WorldArea*m) {
+ static uint32_t pixels[512*512];
+ static struct {uint16_t vram[0x5000],palette[256],fixed;uint8_t select,sub,half,flash;bool valid;} key;
+ const WorldBackground*b=&m->background;
+ const uint8_t select=b->select&2,sub=b->sub&1,half=b->math&0x40;
+ if(key.valid&&key.fixed==b->fixed&&key.select==select&&key.sub==sub&&key.half==half&&key.flash==m->raster_flash&&
+    !memcmp(key.palette,m->palette,sizeof key.palette)&&!memcmp(key.vram,m->vram+0x1000,sizeof key.vram))return pixels;
+ key.valid=true;key.fixed=b->fixed;key.select=select;key.sub=sub;key.half=half;key.flash=m->raster_flash;
+ memcpy(key.palette,m->palette,sizeof key.palette);memcpy(key.vram,m->vram+0x1000,sizeof key.vram);
+ const uint32_t fixed=(uint32_t)(b->fixed&31)<<16|(uint32_t)(b->fixed>>5&31)<<8|(b->fixed>>10&31);
+ for(unsigned y=0;y<512;y++)for(unsigned x=0;x<512;x++) {
+  uint32_t c=fixed|(half&&!select?0x80000000u:0);
+  if(select&&sub) {
+   unsigned tx=x>>3,ty=y>>3,tile=m->vram[0x1000+(tx>>5)*0x400+(ty>>5)*0x800+(ty&31)*32+(tx&31)];
+   unsigned p=tile_color(m,tile,x&7,y&7);
+   if(p) {
+    p=background_palette(m,p);
+    c=(uint32_t)(p&31)<<16|(uint32_t)(p>>5&31)<<8|(p>>10&31)|(half?0x80000000u:0);
+   }
+  }
+  pixels[y*512+x]=c;
+ }
+ return pixels;
+}
+/* background_math for a row of outdoor terrain pixels. Bit 5 of each byte
+ * catches the carry or borrow; the loops are plain so that they vectorize. */
+static void outdoor_math_row(const WorldArea*m,const uint32_t*overlay,uint32_t*restrict pixels,
+    const uint8_t*restrict priority,int n,int wx,int wy) {
+ const WorldBackground*b=&m->background;
+ const uint32_t solid=b->math&2?~0u:0,backdrop=b->math&32?~0u:0;
+ const uint32_t*row=overlay+(size_t)((unsigned)(wy+b->scroll[2]-b->scroll[3])&511)*512;
+ for(int x=0;x<n;) {
+  const unsigned u=(unsigned)(wx+x+b->scroll[0]-b->scroll[1])&511;
+  const int run=n-x<(int)(512-u)?n-x:(int)(512-u);
+  const uint32_t*restrict over=row+u;uint32_t*restrict to=pixels+x;const uint8_t*restrict above=priority+x;
+  if(b->math&0x80)for(int i=0;i<run;i++) {
+   const uint32_t half=0u-(over[i]>>31),use=above[i]?solid:backdrop;
+   uint32_t sum=((to[i]>>3&0x1f1f1f)|0x202020)-(over[i]&0x1f1f1f),keep=sum>>5&0x010101;
+   sum&=(keep<<5)-keep;
+   sum=(sum&~half)|(sum>>1&0x0f0f0f&half);
+   to[i]=(to[i]&~use)|((0xff000000u|sum<<3|(sum>>2&0x070707))&use);
+  }else for(int i=0;i<run;i++) {
+   const uint32_t half=0u-(over[i]>>31),use=above[i]?solid:backdrop;
+   uint32_t sum=(to[i]>>3&0x1f1f1f)+(over[i]&0x1f1f1f),carry=sum>>5&0x010101;
+   sum=((sum|((carry<<5)-carry))&0x1f1f1f&~half)|(sum>>1&0x1f1f1f&half);
+   to[i]=(to[i]&~use)|((0xff000000u|sum<<3|(sum>>2&0x070707))&use);
+  }
+  x+=run;
+ }
+}
 static uint32_t tile_pixel(const WorldArea *r,unsigned tile,unsigned x,unsigned y,uint8_t*priority) {
  if(tile&0x4000)x=7-x;if(tile&0x8000)y=7-y;
  unsigned adr=(0x2000+(tile&1023)*16+y)&0x7fff;
@@ -369,12 +424,23 @@ static uint32_t tile_pixel(const WorldArea *r,unsigned tile,unsigned x,unsigned 
  *priority=p?(tile&0x2000?3:2):0;
  return color(background_palette(r,p?((tile>>10)&7)*16+p:0));
 }
+static void clear_stale(WorldArea*r) {
+ if(r->stale)memset(r->stale_tiles,0,sizeof r->stale_tiles);
+ r->stale=false;
+}
 static void rasterize(unsigned id) {
  WorldArea *r=areas[id];if(!r)return;
  bool flash=native_background_flash();if(flash!=r->raster_flash){r->raster_flash=flash;r->dirty=true;}
  int dx,dy,qx,qy;uint64_t lamp=lamp_projection(r,&dx,&dy,&qx,&qy);
  if(lamp!=r->raster_lamp){r->raster_lamp=lamp;r->dirty=true;}
- if(!r->dirty)return;
+ if(!r->dirty&&r->stale&&id>=ZW_OUTDOOR_AREAS) {
+  /* Dungeon pixels blend two layers; redraw the room if it shows a new tile. */
+  for(unsigned i=0;i<4096&&!r->dirty;i++)
+   r->dirty=r->stale_tiles[r->tiles[i]&1023]||
+     r->stale_tiles[(r->ram[0x4000+i*2]|r->ram[0x4001+i*2]<<8)&1023];
+ }
+ if(!r->dirty&&(!r->stale||id>=ZW_OUTDOOR_AREAS)){clear_stale(r);return;}
+ const bool all=r->dirty||!r->raster||!r->raster_priority;
  unsigned size=r->size;
  if(!r->raster)r->raster=malloc((size_t)size*size*4);
  if(!r->raster_priority)r->raster_priority=malloc((size_t)size*size);
@@ -390,7 +456,7 @@ static void rasterize(unsigned id) {
    r->raster_priority[i]=best?(best>=8?3:2):0;
    r->raster[i]=background_math(r,color(background_palette(r,pixel)),selected,(int)x+area_x(id),(int)y+area_y(id));
   }
-  r->dirty=false;return;
+  r->dirty=false;clear_stale(r);return;
  }
  for(unsigned my=0;my<size/16;my++)for(unsigned mx=0;mx<size/16;mx++) {
   unsigned mt=r->tiles[my*64+mx];
@@ -398,13 +464,14 @@ static void rasterize(unsigned id) {
   const uint8_t *def=RomPtr(0x0f8000+mt*8);
   for(unsigned q=0;q<4;q++) {
    unsigned tile=def[q*2]|def[q*2+1]<<8;
+   if(!all&&!r->stale_tiles[tile&1023])continue;
    for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++) {
     size_t i=(my*16+(q>>1)*8+y)*size+mx*16+(q&1)*8+x;
     r->raster[i]=tile_pixel(r,tile,x,y,&r->raster_priority[i]);
    }
   }
  }
- r->dirty=false;
+ r->dirty=false;clear_stale(r);
 }
 /* Outdoor native actor fields, including the word-sized authored spawn ID.
  * Portals and held actors travel in the live CPU context; cached pools must
@@ -464,12 +531,21 @@ static uint8_t* target_ram(const ArrowTarget*t) {
 static void restore_mirrored_actor(void) {
  if(mirrored_slot>=0){write_actor(g_ram,(unsigned)mirrored_slot,&mirrored_actor);mirrored_slot=-1;}
 }
+/* Terrain draws from 1024 tiles at $2000. Everything else in VRAM, such as
+ * Link's own animation, leaves the raster valid. */
+#define ZW_TILES 0x2000
+static void stale_tiles(WorldArea*r,unsigned first,unsigned count,const void*tiles) {
+ const uint16_t*from=tiles;const uint16_t*to=r->vram+ZW_TILES+first*16;
+ if(!memcmp(to,from,count*32))return;
+ for(unsigned i=0;i<count;i++)if(memcmp(to+i*16,from+i*16,32))r->stale_tiles[first+i]=1;
+ r->stale=true;
+}
 static void capture(unsigned id) {
  WorldArea *r=areas[id];
  if((((id>=ZW_OUTDOOR_AREAS)||!collision_window)&&memcmp(r->tiles,g_ram+0x2000,8192))||
     (id>=ZW_OUTDOOR_AREAS&&memcmp(r->ram+0x4000,g_ram+0x4000,8192))||
-    memcmp(r->vram,g_ppu->vram,sizeof r->vram)||
-    memcmp(r->palette,g_ppu->cgram,sizeof r->palette))r->dirty=true;
+    memcmp(r->palette,g_ppu->cgram,sizeof r->palette/2))r->dirty=true;
+ stale_tiles(r,0,1024,g_ppu->vram+ZW_TILES);
  memcpy(r->ram,g_ram,sizeof r->ram);
  if(r->populated&&id<ZW_OUTDOOR_AREAS)remove_cached_travelers(r->ram);
  if(id>=ZW_OUTDOOR_AREAS||!collision_window)memcpy(r->tiles,g_ram+0x2000,sizeof r->tiles);
@@ -1790,7 +1866,8 @@ static void animate_area(WorldArea*r) {
  if(source!=0xa680&&source!=0xaa80&&source!=0xae80)return;
  unsigned destination=r->ram[0x1b]?0x3b00:0x3c00;
  if(memcmp(r->vram+destination,r->ram+source,0x400)) {
-  memcpy(r->vram+destination,r->ram+source,0x400);r->dirty=true;
+  stale_tiles(r,(destination-ZW_TILES)/16,32,r->ram+source);
+  memcpy(r->vram+destination,r->ram+source,0x400);
  }
 }
 static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
@@ -1870,14 +1947,13 @@ const uint32_t *ZeldaWorldPresent(const uint32_t *native,int native_pitch,
   int rr=clamp(ax+size-camera_x,0,w),bb=clamp(ay+size-camera_y,0,h);
   if(l>=rr||t>=bb||!ensure(id))continue;
   WorldArea*r=areas[id];animate_area(r);rasterize(id);if(!r->raster||!r->raster_priority)continue;
+  const WorldArea*math_area=background_math_area(r);
+  const uint32_t*overlay=math_area->background.math&0x22?outdoor_overlay(math_area):NULL;
   for(int y=t;y<bb;y++) {
    size_t source=(size_t)(y+camera_y-ay)*size+l+camera_x-ax,destination=(size_t)y*w+l;
    memcpy(canvas+destination,r->raster+source,(size_t)(rr-l)*4);
    memcpy(canvas_priority+destination,r->raster_priority+source,(size_t)(rr-l));
-   if(background_math_area(r)->background.math&0x22)for(int x=l;x<rr;x++) {
-    size_t i=(size_t)y*w+x;
-    canvas[i]=background_math(r,canvas[i],canvas_priority[i]?1:5,x+camera_x,y+camera_y);
-   }
+   if(overlay)outdoor_math_row(math_area,overlay,canvas+destination,canvas_priority+destination,rr-l,l+camera_x,y+camera_y);
   }
  }
  unsigned active_id=owner(rd16(0x8a));
