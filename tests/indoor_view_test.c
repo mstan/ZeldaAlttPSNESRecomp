@@ -1,4 +1,4 @@
-/* ROM-free checks of the zoomed-out view indoors. */
+/* ROM-free checks of the view indoors. */
 #include "zelda_indoor_view.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,20 +21,26 @@ static const int kWindows[][2] = {
     {960, 720}, {1280, 720}, {1920, 1080}, {3440, 1440}, {900, 1500}, {768, 672}};
 
 /* Nothing outside the area while the area is larger than the view, all of the
- * area otherwise, never larger than 100%, and never smaller when zoomed in. */
+ * area otherwise. Exact scale from 100% up; below it never larger than 100%,
+ * and each step out shows at least as much as the one before. */
 static void resting(ZeldaIndoorArea a) {
   const int aw = a.right - a.left, ah = a.bottom - a.top;
   for (unsigned i = 0; i < sizeof(kWindows) / sizeof(kWindows[0]); i++) {
     const int dw = kWindows[i][0], dh = kWindows[i][1];
     int last = 0;
-    for (int zoom = 2; zoom >= 1; zoom--)
+    for (int zoom = 8; zoom >= 1; zoom--)
       for (int fx = a.left; fx < a.right; fx += 7)
         for (int fy = a.top; fy < a.bottom; fy += 31) {
           const ZeldaIndoorView v = ZeldaIndoorViewFor(a, dw, dh, zoom, 3, fx, fy);
-          CHECK(v.width >= dw / 3 && v.height >= dh / 3);
-          CHECK(v.width <= dw / zoom && v.height <= dh / zoom);
+          if (zoom >= 3) {
+            CHECK(v.width == (dw / zoom < 128 ? 128 : dw / zoom));
+            CHECK(v.height == (dh / zoom < 96 ? 96 : dh / zoom));
+          } else {
+            CHECK(v.width >= dw / 3 && v.height >= dh / 3);
+            CHECK(v.width <= dw / zoom && v.height <= dh / zoom);
+          }
           CHECK(v.width >= last);
-          CHECK(abs(v.width * dh - v.height * dw) <= dw + dh);
+          if (dw / zoom >= 128 && dh / zoom >= 96) CHECK(abs(v.width * dh - v.height * dw) <= dw + dh);
           if (aw >= v.width) CHECK(v.x >= a.left && v.x + v.width <= a.right);
           else CHECK(v.x < a.left && NEAR(a.left - v.x, v.x + v.width - a.right, 1));
           if (ah >= v.height) CHECK(v.y >= a.top && v.y + v.height <= a.bottom);
@@ -44,7 +50,8 @@ static void resting(ZeldaIndoorArea a) {
   }
 }
 
-/* A scroll begins and ends at the resting areas and never jumps. */
+/* A scroll begins and ends at the resting areas and never jumps, at any zoom,
+ * while Link walks through the door between them. */
 static void scroll(ZeldaSpan ax, ZeldaSpan ay, ZeldaSpan bx, ZeldaSpan by) {
   const bool sideways = bx.lo > ax.hi || bx.hi < ax.lo;
   const int from = sideways ? (bx.lo > ax.hi ? ax.hi : ax.lo) : (by.lo > ay.hi ? ay.hi : ay.lo);
@@ -52,6 +59,10 @@ static void scroll(ZeldaSpan ax, ZeldaSpan ay, ZeldaSpan bx, ZeldaSpan by) {
   const ZeldaIndoorArea a = ZeldaIndoorReach(ax, ay), b = ZeldaIndoorReach(bx, by);
   ZeldaIndoorArea last = a;
   const int step = to > from ? 4 : -4;
+  /* The seam, and Link 20 pixels before it at first and 20 past it at last. */
+  const int seam = to > from ? (sideways ? b.left : b.top) : (sideways ? a.left : a.top);
+  const int fixed = sideways ? a.top + 120 : a.left + 120;
+  int walked = seam - (to > from ? 20 : -20);
   for (int p = from;; p += step) {
     if (to > from ? p > to : p < to) p = to;
     const ZeldaIndoorArea s = sideways ? ZeldaIndoorBetween(ax, ay, bx, by, p, ay.lo)
@@ -60,11 +71,23 @@ static void scroll(ZeldaSpan ax, ZeldaSpan ay, ZeldaSpan bx, ZeldaSpan by) {
     CHECK(NEAR(s.left, last.left, 9) && NEAR(s.right, last.right, 9));
     CHECK(NEAR(s.top, last.top, 9) && NEAR(s.bottom, last.bottom, 9));
     for (unsigned i = 0; i < sizeof(kWindows) / sizeof(kWindows[0]); i++) {
-      const int dw = kWindows[i][0], dh = kWindows[i][1], fx = (a.left + b.right) / 2, fy = (a.top + b.bottom) / 2;
-      const ZeldaIndoorView v = ZeldaIndoorViewFor(last, dw, dh, 1, 3, fx, fy);
-      const ZeldaIndoorView w = ZeldaIndoorViewFor(s, dw, dh, 1, 3, fx, fy);
-      CHECK(NEAR(v.width, w.width, 45) && NEAR(v.height, w.height, 19));
+      const int dw = kWindows[i][0], dh = kWindows[i][1];
+      for (int zoom = 1; zoom <= 8; zoom++) {
+        const int now = seam + (to > from ? 1 : -1) * (40 * (p - from) / (to - from) - 20);
+        const ZeldaIndoorView v = ZeldaIndoorViewFor(last, dw, dh, zoom, 3,
+            sideways ? walked : fixed, sideways ? fixed : walked);
+        const ZeldaIndoorView w = ZeldaIndoorViewFor(s, dw, dh, zoom, 3,
+            sideways ? now : fixed, sideways ? fixed : now);
+        if (zoom >= 3) {
+          CHECK(v.width == w.width && v.height == w.height);
+          CHECK(NEAR(v.x, w.x, 9) && NEAR(v.y, w.y, 9));
+        } else {
+          CHECK(NEAR(v.width, w.width, 45) && NEAR(v.height, w.height, 19));
+          CHECK(NEAR(v.x, w.x, 32) && NEAR(v.y, w.y, 19));
+        }
+      }
     }
+    walked = seam + (to > from ? 1 : -1) * (40 * (p - from) / (to - from) - 20);
     last = s;
     if (p == to) break;
   }
@@ -77,6 +100,11 @@ int main(void) {
   CHECK(house.left == 2304 && house.right == 2560 && house.top == 8448 && house.bottom == 8688);
   ZeldaIndoorView v = ZeldaIndoorViewFor(house, 960, 720, 1, 3, 2424, 8664);
   CHECK(v.width == 320 && v.height == 240 && v.x == 2272 && v.y == 8448);
+  /* 100% and the steps below it are the same picture when all of it fits. */
+  for (int zoom = 1; zoom <= 3; zoom++) {
+    v = ZeldaIndoorViewFor(house, 3440, 1440, zoom, 3, 2424, 8664);
+    CHECK(v.width == 1146 && v.height == 480 && v.x == 1859 && v.y == 8328);
+  }
   v = ZeldaIndoorViewFor(ZeldaIndoorReach(across(0, 0, true), down(0, 0, true)), 960, 720, 1, 3, 250, 250);
   CHECK(v.height == 496 && v.y == 0 && v.width == 661);
 

@@ -59,8 +59,8 @@ ZeldaIndoorView ZeldaIndoorViewFor(ZeldaIndoorArea area, int window_width,
   const double fit_x = (double)window_width / (area.right - area.left);
   const double fit_y = (double)window_height / (area.bottom - area.top);
   double scale = fit_x < fit_y ? fit_x : fit_y;
-  if (scale < zoom) scale = zoom;
   if (scale > normal) scale = normal;
+  if (scale < zoom) scale = zoom;
   ZeldaIndoorView v;
   v.width = (int)(window_width / scale + 0.001);
   v.height = (int)(window_height / scale + 0.001);

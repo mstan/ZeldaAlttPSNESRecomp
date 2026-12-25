@@ -1,7 +1,7 @@
 #pragma once
 #include "zelda_wide.h"
 
-/* What a zoomed-out view may show indoors. Pure calculations; zelda_world.c
+/* What the view may show indoors. Pure calculations; zelda_world.c
  * reads the guest state. A room is 512x512 pixels, but the game often lets the
  * camera move in only part of it, and fills the rest with other or unused
  * rooms. The game's own camera limits say how much belongs together. */
@@ -22,9 +22,10 @@ ZeldaIndoorArea ZeldaIndoorBetween(ZeldaSpan ax, ZeldaSpan ay, ZeldaSpan bx,
 ZeldaIndoorArea ZeldaIndoorToward(ZeldaIndoorArea from, ZeldaIndoorArea to, int step);
 
 /* The view for a window at `zoom` window pixels per game pixel, `normal` being
- * 100%. It stops zooming out where the whole area is visible, never magnifies
- * more than 100%, keeps the window's shape, stays inside the area while that is
- * larger than the view, and centers it otherwise. */
+ * 100%. Zooming out stops where the whole area is visible, or at 100% if that
+ * already shows it. From 100% up the scale is exactly `zoom`. The view keeps
+ * the window's shape, stays inside the area while that is larger than the view,
+ * and centers it otherwise. */
 ZeldaIndoorView ZeldaIndoorViewFor(ZeldaIndoorArea area, int window_width,
                                    int window_height, int zoom, int normal,
                                    int follow_x, int follow_y);

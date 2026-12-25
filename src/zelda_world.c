@@ -1656,8 +1656,8 @@ static void select_interaction_context(void) {
  }
  last_area=(int)selected;interaction_context_changed=true;
 }
-/* The part of the floor a zoomed-out view shows: what the game's own camera
- * can reach now. Follows the guest frame by frame, but is presentation only. */
+/* The part of the floor the view shows: what the game's own camera can reach
+ * now. Follows the guest frame by frame, but is presentation only. */
 static struct {
  bool valid;
  unsigned room;
@@ -1714,7 +1714,7 @@ static void dungeon_step(void) {
  active_world=ZW_OUTDOOR_AREAS;last_area=(int)id;
  native_oam_x=rd16(0xe2);native_oam_y=rd16(0xe8);
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component(id-ZW_OUTDOOR_AREAS,rooms);
- /* Zoomed out shows no further rooms, so it wakes none either. */
+ /* Zooming out shows no further rooms, so it wakes none either. */
  int scale=zoom<ZW_ZOOM_NORMAL?ZW_ZOOM_NORMAL:zoom;
  int w=clamp(drawable_w/scale,128,8192),h=clamp(drawable_h/scale,96,10240);
  int x=rd16(0x22),y=ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78]);
@@ -1913,8 +1913,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  if(active_world!=ZW_OUTDOOR_AREAS||last_area<ZW_OUTDOOR_AREAS||!projected_dungeon())return NULL;
  uint16_t rooms[ZD_ROOM_COUNT];unsigned n=dungeon_component((unsigned)last_area-ZW_OUTDOOR_AREAS,rooms);
  if(!n)return NULL;
- const bool bounded=!atlas&&zoom<ZW_ZOOM_NORMAL;
- if(bounded&&indoor_scroll()) {
+ if(!atlas&&indoor_scroll()) {
   /* A one-way door does not join the two rooms of a scroll in the graph. */
   unsigned i=0;while(i<n&&rooms[i]!=rd16(0xa0))i++;
   if(i==n&&n<ZD_ROOM_COUNT&&rd16(0xa0)<ZD_ROOM_COUNT)rooms[n++]=rd16(0xa0);
@@ -1925,12 +1924,8 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
   if(x<left)left=x;if(y<top)top=y;if(x+512>right)right=x+512;if(y+512>bottom)bottom=y+512;
  }
  drawable_w=dw;drawable_h=dh;
- int w=atlas?right-left:clamp(dw/zoom,128,right-left);
- int h=atlas?bottom-top:clamp(dh/zoom,96,bottom-top);
- int view_x=clamp((int)rd16(0x22)-w/2,left,right-w);
- int view_y=clamp(ZeldaWorldFollowY(rd16(0x20),rd16(0x24),g_ram[0x78])-h/2,top,bottom-h);
- if(atlas){view_x=left;view_y=top;}
- if(bounded) {
+ int w=right-left,h=bottom-top,view_x=left,view_y=top;
+ if(!atlas) {
   if(!indoor.valid||indoor.generation!=RtlStateGeneration())indoor_follow();
   const ZeldaIndoorArea a=indoor.shown;
   const ZeldaIndoorView v=ZeldaIndoorViewFor(a,dw,dh,zoom,ZW_ZOOM_NORMAL,
@@ -1945,7 +1940,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  }
  uint64_t before=SDL_GetPerformanceCounter();
  camera_x=view_x;camera_y=view_y;
- /* The part of the canvas inside the bounds; all of it unless zoomed out. */
+ /* The part of the canvas inside the bounds; all of it in the atlas. */
  const int in_l=clamp(left-camera_x,0,w),in_r=clamp(right-camera_x,0,w);
  const int in_t=clamp(top-camera_y,0,h),in_b=clamp(bottom-camera_y,0,h);
  for(size_t i=0;i<count;i++)canvas[i]=0xff000000u;
@@ -1964,7 +1959,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
  unsigned active=native_area();
  for(unsigned i=0;i<n;i++) {
   unsigned id=ZW_OUTDOOR_AREAS+rooms[i];WorldArea*r=areas[id];if(!r||!r->valid)continue;
-  if(bounded&&(area_x(id)>=right||area_x(id)+512<=left||area_y(id)>=bottom||area_y(id)+512<=top))continue;
+  if(!atlas&&(area_x(id)>=right||area_x(id)+512<=left||area_y(id)>=bottom||area_y(id)+512<=top))continue;
   if(id!=active||live_pieces_valid)for(unsigned j=r->piece_count;j--;)draw_piece(r,&r->pieces[j],w,h);
  }
  WorldArea*r=active<ZW_AREAS?areas[active]:NULL;
@@ -1975,7 +1970,7 @@ static const uint32_t*dungeon_present(int dw,int dh,int*width,int*height) {
   WorldPiece pieces[128];unsigned c=0;collect_oam(r,pieces,&c,native_oam_x,native_oam_y);
   for(unsigned i=c;i--;)draw_piece(r,&pieces[i],w,h);
  }
- if(bounded)for(int y=0;y<h;y++) {
+ if(!atlas)for(int y=0;y<h;y++) {
   /* Actors may stand partly outside what is shown. */
   uint32_t*row=canvas+(size_t)y*w;const int l=y<in_t||y>=in_b?w:in_l;
   for(int x=0;x<l;x++)row[x]=0xff000000u;
